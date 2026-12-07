@@ -47,16 +47,16 @@ int main() {
                                           },
                                           .listener_parameters = {},
                                       }));
-    listener.listener_started.connect([&] {
+    auto listener_started_connection = listener.listener_started.connect([&] {
       finish_listener(true);
     });
 
-    listener.listener_recovery_required.connect([&](const auto& request) {
+    auto listener_recovery_required_connection = listener.listener_recovery_required.connect([&](const auto& request) {
       std::cerr << "Listener recovery required: " << request.error.message() << '\n';
       finish_listener(false);
     });
-    listener.request_received.connect([&](const auto& context,
-                                          auto data) {
+    auto listener_request_received_connection = listener.request_received.connect([&](const auto& context,
+                                                                                      auto data) {
       auto reply = context.reply;
       listener.async_reply(reply,
                            data);
@@ -77,15 +77,15 @@ int main() {
                                           .endpoint = listener.copy_endpoint(),
                                       },
                                   }));
-    client.client_recovery_required.connect([&](const auto& request) {
+    auto client_recovery_required_connection = client.client_recovery_required.connect([&](const auto& request) {
       std::cerr << "Client recovery required: " << request.error.message() << '\n';
       finish(1);
     });
-    client.connection_retry_scheduled.connect([&](const auto& error) {
+    auto client_connection_retry_scheduled_connection = client.connection_retry_scheduled.connect([&](const auto& error) {
       std::cerr << "Connection retry scheduled: " << error.message() << '\n';
       finish(1);
     });
-    client.peer_ready.connect([&](const auto& context) {
+    auto client_peer_ready_connection = client.peer_ready.connect([&](const auto& context) {
       auto id = context.id;
       const std::string message = "Hello from cpp-osx-xpc!";
       auto data = std::make_shared<const std::vector<uint8_t>>(message.begin(),

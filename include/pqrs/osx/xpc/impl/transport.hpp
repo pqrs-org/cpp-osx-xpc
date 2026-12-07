@@ -22,10 +22,10 @@
 #include <expected>
 #include <functional>
 #include <memory>
-#include <nod/nod.hpp>
 #include <optional>
 #include <pqrs/dispatcher.hpp>
 #include <pqrs/gsl.hpp>
+#include <pqrs/signal_slot.hpp>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -51,26 +51,27 @@ class transport : public pqrs::dispatcher::extra::dispatcher_client {
 
 public:
   // All signals and completions run on the supplied dispatcher.
+  // Keep the connections returned by connect() for as long as their handlers are needed.
   // started means activated locally, not that launchd has confirmed registration.
   // Terminal failure: this transport stops processing work. Pending operations
   // are abandoned; the owner must follow the emitted recovery request.
   // Handlers must not throw and must enqueue destruction/reinitialization, rather
   // than destroying this transport during signal emission.
-  nod::signal<void(const client_recovery_request&)> client_recovery_required;
-  nod::signal<void()> listener_started;
+  signal_slot::signal<void(const client_recovery_request&)> client_recovery_required;
+  signal_slot::signal<void()> listener_started;
   // Terminal listener failure. This transport cannot be started again.
   // recommended_action tells the owner how to restore the service after
   // deferring this transport's destruction until signal delivery has returned.
-  nod::signal<void(const listener_recovery_request&)> listener_recovery_required;
+  signal_slot::signal<void(const listener_recovery_request&)> listener_recovery_required;
   // The client could not establish or re-establish a ready peer session and
   // will retry automatically. Terminal failures require owner recovery instead.
   // peer_invalidated is also emitted when a created peer is invalidated.
-  nod::signal<void(const std::error_code&)> connection_retry_scheduled;
-  nod::signal<void(const peer_context&)> peer_ready;
-  nod::signal<void(const peer_context&)> peer_interrupted;
-  nod::signal<void(const peer_context&, const std::error_code&)> peer_invalidated;
-  nod::signal<void(const peer_context&, std::shared_ptr<const std::vector<uint8_t>>)> message_received;
-  nod::signal<void(const request_context&, std::shared_ptr<const std::vector<uint8_t>>)> request_received;
+  signal_slot::signal<void(const std::error_code&)> connection_retry_scheduled;
+  signal_slot::signal<void(const peer_context&)> peer_ready;
+  signal_slot::signal<void(const peer_context&)> peer_interrupted;
+  signal_slot::signal<void(const peer_context&, const std::error_code&)> peer_invalidated;
+  signal_slot::signal<void(const peer_context&, std::shared_ptr<const std::vector<uint8_t>>)> message_received;
+  signal_slot::signal<void(const request_context&, std::shared_ptr<const std::vector<uint8_t>>)> request_received;
 
   transport(std::weak_ptr<pqrs::dispatcher::dispatcher> dispatcher,
             const Options& options)
