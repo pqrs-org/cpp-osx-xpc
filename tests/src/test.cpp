@@ -18,14 +18,16 @@ namespace {
 template <typename T>
 concept has_listener_api = requires(T& value) {
   value.copy_endpoint();
-  value.listener_started;
-  value.listener_recovery_required;
+  typename T::handlers;
+  value.connect({.listener_started = [] {}});
+  value.connect({.listener_recovery_required = [](const auto&) {}});
 };
 
 template <typename T>
 concept has_client_api = requires(T& value) {
-  value.client_recovery_required;
-  value.connection_retry_scheduled;
+  typename T::handlers;
+  value.connect({.client_recovery_required = [](const auto&) {}});
+  value.connect({.connection_retry_scheduled = [](const auto&) {}});
 };
 
 // Keep role-specific APIs and options unavailable on the other transport role.
@@ -61,8 +63,10 @@ object start_listener(listener& listener) {
   // Wait for listener startup before handing its anonymous endpoint to a client.
   auto ready = std::make_shared<std::promise<void>>();
   auto future = ready->get_future();
-  auto connection = listener.listener_started.connect([ready] {
-    ready->set_value();
+  auto connection = listener.connect({
+      .listener_started = [ready] {
+        ready->set_value();
+      },
   });
   listener.async_start();
 
@@ -416,6 +420,36 @@ int main() {
     expect(!value.matches_session(interrupted_session));
   };
 
+  "copying a handler can release the last transport owner"_test = [&] {
+    struct release_on_copy final {
+      std::unique_ptr<listener>& owner;
+      bool& armed;
+
+      release_on_copy(std::unique_ptr<listener>& owner, bool& armed) noexcept
+          : owner(owner), armed(armed) {}
+
+      release_on_copy(const release_on_copy& other)
+          : owner(other.owner), armed(other.armed) {
+        if (armed) {
+          owner.reset();
+        }
+      }
+
+      void operator()() const {}
+    };
+
+    auto listener = std::make_unique<pqrs::osx::xpc::listener>(dispatcher);
+    bool armed = false;
+    const pqrs::osx::xpc::listener::handlers callbacks{
+        .listener_started = release_on_copy(listener, armed),
+    };
+
+    armed = true;
+    auto subscription = listener->connect(callbacks);
+    expect(listener == nullptr);
+    expect(!subscription.connected());
+  };
+
   "request replies and notifications preserve dispatcher execution"_test = [&] {
     std::atomic<peer_id> listener_peer{0}, client_peer{0};
     std::atomic<uid_t> listener_peer_euid{static_cast<uid_t>(-1)};
@@ -429,32 +463,51 @@ int main() {
     std::atomic<uid_t> request_peer_euid{static_cast<uid_t>(-1)};
     std::atomic<uid_t> message_peer_euid{static_cast<uid_t>(-1)};
     std::atomic<bool> on_dispatcher{false}, notified{false};
+    std::atomic<int> observed_peers{0}, removed_callbacks{0};
 
     pqrs::osx::xpc::listener listener(dispatcher,
                                       listener_options({
                                           .common_parameters = {},
                                           .listener_parameters = {},
                                       }));
-    auto listener_peer_ready_connection = listener.peer_ready.connect([&](const auto& context) {
-      auto id = context.id;
-      listener_peer = id;
-      expect(context.identity.has_value());
-      listener_peer_euid = context.identity->get_euid();
-      listener_peer_egid = context.identity->get_egid();
-      listener_peer_audit_session_id = context.identity->get_audit_session_id();
-      listener_peer_pid = context.identity->get_pid();
-      on_dispatcher = listener.dispatcher_thread();
+    expect(!listener.connect({}).connected());
+    auto removed_connection = listener.connect({
+        .peer_ready = [&](const auto&) {
+          ++removed_callbacks;
+        },
+        .request_received = [&](const auto&, const auto&) {
+          ++removed_callbacks;
+        },
     });
-    auto listener_request_received_connection = listener.request_received.connect([&](const auto& context,
-                                                                                      auto data) {
-      auto id = context.peer.id;
-      auto request = context.reply;
-      expect(context.peer.identity.has_value());
-      request_peer_euid = context.peer.identity->get_euid();
-      listener.async_reply(request,
-                           data);
-      listener.async_send(id,
-                          std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{4, 3, 2, 1}));
+    expect(removed_connection.connected());
+    removed_connection.reset();
+
+    auto observer_connection = listener.connect({
+        .peer_ready = [&](const auto&) {
+          ++observed_peers;
+        },
+    });
+    auto listener_connection = listener.connect({
+        .peer_ready = [&](const auto& context) {
+          auto id = context.id;
+          listener_peer = id;
+          expect(context.identity.has_value());
+          listener_peer_euid = context.identity->get_euid();
+          listener_peer_egid = context.identity->get_egid();
+          listener_peer_audit_session_id = context.identity->get_audit_session_id();
+          listener_peer_pid = context.identity->get_pid();
+          on_dispatcher = listener.dispatcher_thread();
+        },
+        .request_received = [&](const auto& context, auto data) {
+          auto id = context.peer.id;
+          auto request = context.reply;
+          expect(context.peer.identity.has_value());
+          request_peer_euid = context.peer.identity->get_euid();
+          listener.async_reply(request,
+                               data);
+          listener.async_send(id,
+                              std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{4, 3, 2, 1}));
+        },
     });
 
     pqrs::osx::xpc::client client(dispatcher,
@@ -464,20 +517,21 @@ int main() {
                                           .endpoint = start_listener(listener),
                                       },
                                   }));
-    auto client_peer_ready_connection = client.peer_ready.connect([&](const auto& context) {
-      auto id = context.id;
-      client_peer = id;
-      expect(context.identity.has_value());
-      client_peer_euid = context.identity->get_euid();
-      client_peer_egid = context.identity->get_egid();
-      client_peer_audit_session_id = context.identity->get_audit_session_id();
-      client_peer_pid = context.identity->get_pid();
-    });
-    auto client_message_received_connection = client.message_received.connect([&](const auto& context,
-                                                                                  auto data) {
-      expect(context.identity.has_value());
-      message_peer_euid = context.identity->get_euid();
-      notified = *data == std::vector<uint8_t>{4, 3, 2, 1};
+    auto client_connection = client.connect({
+        .peer_ready = [&](const auto& context) {
+          auto id = context.id;
+          client_peer = id;
+          expect(context.identity.has_value());
+          client_peer_euid = context.identity->get_euid();
+          client_peer_egid = context.identity->get_egid();
+          client_peer_audit_session_id = context.identity->get_audit_session_id();
+          client_peer_pid = context.identity->get_pid();
+        },
+        .message_received = [&](const auto& context, auto data) {
+          expect(context.identity.has_value());
+          message_peer_euid = context.identity->get_euid();
+          notified = *data == std::vector<uint8_t>{4, 3, 2, 1};
+        },
     });
 
     // Wait for the handshake and verify the notification thread.
@@ -517,6 +571,8 @@ int main() {
     expect(roundtrip.load());
     expect(request_peer_euid == geteuid());
     expect(message_peer_euid == geteuid());
+    expect(observed_peers == 1);
+    expect(removed_callbacks == 0);
   };
 
   "listener peer limit rejects excess connections without disrupting admitted peers"_test = [&] {
@@ -532,14 +588,15 @@ int main() {
                 .max_peer_count = 1,
             },
         }));
-    auto listener_peer_ready_connection = listener.peer_ready.connect([&](const auto&) {
-      ++listener_peers;
-    });
-    auto listener_request_received_connection = listener.request_received.connect([&](const auto& context,
-                                                                                      auto data) {
-      auto token = context.reply;
-      listener.async_reply(token,
-                           data);
+    auto listener_connection = listener.connect({
+        .peer_ready = [&](const auto&) {
+          ++listener_peers;
+        },
+        .request_received = [&](const auto& context, auto data) {
+          auto token = context.reply;
+          listener.async_reply(token,
+                               data);
+        },
     });
 
     auto endpoint = start_listener(listener);
@@ -551,9 +608,11 @@ int main() {
                 .endpoint = endpoint,
             },
         }));
-    auto admitted_client_peer_ready_connection = admitted_client->peer_ready.connect([&](const auto& context) {
-      auto id = context.id;
-      admitted_client_peer = id;
+    auto admitted_client_connection = admitted_client->connect({
+        .peer_ready = [&](const auto& context) {
+          auto id = context.id;
+          admitted_client_peer = id;
+        },
     });
     admitted_client->async_start();
 
@@ -573,12 +632,14 @@ int main() {
                 .endpoint = endpoint,
             },
         }));
-    auto rejected_client_connection_retry_scheduled_connection = rejected_client.connection_retry_scheduled.connect([&](const auto&) {
-      ++rejected_connection_retries;
-    });
-    auto rejected_client_peer_ready_connection = rejected_client.peer_ready.connect([&](const auto& context) {
-      auto id = context.id;
-      recovered_client_peer = id;
+    auto rejected_client_connection = rejected_client.connect({
+        .connection_retry_scheduled = [&](const auto&) {
+          ++rejected_connection_retries;
+        },
+        .peer_ready = [&](const auto& context) {
+          auto id = context.id;
+          recovered_client_peer = id;
+        },
     });
     rejected_client.async_start();
 
@@ -620,12 +681,14 @@ int main() {
                                         listener_options({
                                             .max_message_size = limit,
                                         }));
-      auto listener_request_received_connection = listener.request_received.connect([&](const auto& context,
-                                                                                        auto data) {
-        auto token = context.reply;
-        ++requests;
-        listener.async_reply(token,
-                             data);
+      auto listener_request_connection = listener.connect({
+          .request_received = [&](const auto& context,
+                                  auto data) {
+            auto token = context.reply;
+            ++requests;
+            listener.async_reply(token,
+                                 data);
+          },
       });
 
       pqrs::osx::xpc::client client(dispatcher,
@@ -637,9 +700,11 @@ int main() {
                                             .endpoint = start_listener(listener),
                                         },
                                     }));
-      auto client_peer_ready_connection = client.peer_ready.connect([&](const auto& context) {
-        auto id = context.id;
-        client_peer = id;
+      auto client_connection = client.connect({
+          .peer_ready = [&](const auto& context) {
+            auto id = context.id;
+            client_peer = id;
+          },
       });
 
       client.async_start();
@@ -689,11 +754,13 @@ int main() {
                                       listener_options({
                                           .max_message_size = std::nullopt,
                                       }));
-    auto listener_request_received_connection = listener.request_received.connect([&](const auto& context,
-                                                                                      auto data) {
-      auto token = context.reply;
-      listener.async_reply(token,
-                           data);
+    auto listener_request_connection = listener.connect({
+        .request_received = [&](const auto& context,
+                                auto data) {
+          auto token = context.reply;
+          listener.async_reply(token,
+                               data);
+        },
     });
 
     pqrs::osx::xpc::client client(dispatcher,
@@ -705,9 +772,11 @@ int main() {
                                           .endpoint = start_listener(listener),
                                       },
                                   }));
-    auto client_peer_ready_connection = client.peer_ready.connect([&](const auto& context) {
-      auto id = context.id;
-      client_peer = id;
+    auto client_connection = client.connect({
+        .peer_ready = [&](const auto& context) {
+          auto id = context.id;
+          client_peer = id;
+        },
     });
 
     client.async_start();
@@ -747,15 +816,17 @@ int main() {
                                           .common_parameters = {},
                                           .listener_parameters = {},
                                       }));
-    auto listener_request_received_connection = listener.request_received.connect([&](const auto& context,
-                                                                                      auto) {
-      auto reply = context.reply;
-      if (!unanswered) {
-        unanswered = reply;
-      } else {
-        listener.async_reply(reply,
-                             std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{42}));
-      }
+    auto listener_request_connection = listener.connect({
+        .request_received = [&](const auto& context,
+                                auto) {
+          auto reply = context.reply;
+          if (!unanswered) {
+            unanswered = reply;
+          } else {
+            listener.async_reply(reply,
+                                 std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{42}));
+          }
+        },
     });
 
     pqrs::osx::xpc::client client(dispatcher,
@@ -769,14 +840,15 @@ int main() {
                                           .endpoint = start_listener(listener),
                                       },
                                   }));
-    auto client_peer_ready_connection = client.peer_ready.connect([&](const auto& context) {
-      auto id = context.id;
-      client_peer = id;
-      ++connections;
-    });
-    auto client_peer_invalidated_connection = client.peer_invalidated.connect([&](auto,
-                                                                                  const auto&) {
-      ++closed;
+    auto client_connection = client.connect({
+        .peer_ready = [&](const auto& context) {
+          auto id = context.id;
+          client_peer = id;
+          ++connections;
+        },
+        .peer_invalidated = [&](auto, const auto&) {
+          ++closed;
+        },
     });
 
     client.async_start();
@@ -842,13 +914,14 @@ int main() {
                                           },
                                           .listener_parameters = {},
                                       }));
-    auto listener_request_received_connection = listener.request_received.connect([&](const auto& context,
-                                                                                      auto) {
-      ++requests;
-    });
-    auto listener_peer_invalidated_connection = listener.peer_invalidated.connect([&](auto,
-                                                                                      const auto&) {
-      ++closed;
+    auto listener_connection = listener.connect({
+        .peer_invalidated = [&](auto,
+                                const auto&) {
+          ++closed;
+        },
+        .request_received = [&](const auto& context, auto) {
+          ++requests;
+        },
     });
 
     pqrs::osx::xpc::client client(dispatcher,
@@ -860,9 +933,11 @@ int main() {
                                           .endpoint = start_listener(listener),
                                       },
                                   }));
-    auto client_peer_ready_connection = client.peer_ready.connect([&](const auto& context) {
-      auto id = context.id;
-      client_peer = id;
+    auto client_connection = client.connect({
+        .peer_ready = [&](const auto& context) {
+          auto id = context.id;
+          client_peer = id;
+        },
     });
     client.async_start();
 
@@ -901,18 +976,20 @@ int main() {
                                           .common_parameters = {},
                                           .listener_parameters = {},
                                       }));
-    auto listener_request_received_connection = listener.request_received.connect([&](const auto& context,
-                                                                                      auto) {
-      auto reply = context.reply;
-      replies.push_back(reply);
-      if (replies.size() == 2) {
-        listener.async_reply(replies[1],
-                             std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{2}));
-        listener.async_reply(replies[0],
-                             std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{1}));
-        listener.async_reply(replies[0],
-                             std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{99}));
-      }
+    auto listener_request_connection = listener.connect({
+        .request_received = [&](const auto& context,
+                                auto) {
+          auto reply = context.reply;
+          replies.push_back(reply);
+          if (replies.size() == 2) {
+            listener.async_reply(replies[1],
+                                 std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{2}));
+            listener.async_reply(replies[0],
+                                 std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{1}));
+            listener.async_reply(replies[0],
+                                 std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{99}));
+          }
+        },
     });
 
     pqrs::osx::xpc::client client(dispatcher,
@@ -922,9 +999,11 @@ int main() {
                                           .endpoint = start_listener(listener),
                                       },
                                   }));
-    auto client_peer_ready_connection = client.peer_ready.connect([&](const auto& context) {
-      auto id = context.id;
-      client_peer = id;
+    auto client_connection = client.connect({
+        .peer_ready = [&](const auto& context) {
+          auto id = context.id;
+          client_peer = id;
+        },
     });
 
     client.async_start();
@@ -971,9 +1050,11 @@ int main() {
                                           .common_parameters = {},
                                           .listener_parameters = {},
                                       }));
-    auto listener_peer_ready_connection = listener.peer_ready.connect([&](const auto& context) {
-      auto id = context.id;
-      listener_peer = id;
+    auto listener_connection = listener.connect({
+        .peer_ready = [&](const auto& context) {
+          auto id = context.id;
+          listener_peer = id;
+        },
     });
 
     pqrs::osx::xpc::client client(dispatcher,
@@ -983,31 +1064,35 @@ int main() {
                                           .endpoint = start_listener(listener),
                                       },
                                   }));
-    auto client_peer_ready_connection = client.peer_ready.connect([&](const auto& context) {
-      auto id = context.id;
-      client_peer = id;
+    auto client_connection = client.connect({
+        .peer_ready = [&](const auto& context) {
+          auto id = context.id;
+          client_peer = id;
+        },
     });
 
     // Try replying from the nonowning transport before the owning listener sends the valid reply.
-    auto listener_request_received_connection = listener.request_received.connect([&](const auto& context,
-                                                                                      auto) {
-      auto reply = context.reply;
-      client.async_reply(reply,
-                         std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{99}));
+    auto listener_request_connection = listener.connect({
+        .request_received = [&](const auto& context,
+                                auto) {
+          auto reply = context.reply;
+          client.async_reply(reply,
+                             std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{99}));
 
-      // An invalid-ID request completes after the wrong client's queued reply.
-      // Only then attempt the valid reply on the owning listener.
-      client.async_request({
-          .id = 0,
-          .data = std::make_shared<const std::vector<uint8_t>>(),
-          .completion = [&, reply](auto result) {
-            expect(!result &&
-                   result.error() == make_error_code(errc::not_ready));
+          // An invalid-ID request completes after the wrong client's queued reply.
+          // Only then attempt the valid reply on the owning listener.
+          client.async_request({
+              .id = 0,
+              .data = std::make_shared<const std::vector<uint8_t>>(),
+              .completion = [&, reply](auto result) {
+                expect(!result &&
+                       result.error() == make_error_code(errc::not_ready));
 
-            listener.async_reply(reply,
-                                 std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{42}));
-          },
-      });
+                listener.async_reply(reply,
+                                     std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{42}));
+              },
+          });
+        },
     });
 
     // Confirm the IDs match, then verify the wrong transport did not consume the reply token.
@@ -1048,13 +1133,15 @@ int main() {
                                           .common_parameters = {},
                                           .listener_parameters = {},
                                       }));
-    auto listener_request_received_connection = listener.request_received.connect([&](const auto& context,
-                                                                                      auto) {
-      auto reply = context.reply;
-      if (++requests > 1) {
-        listener.async_reply(reply,
-                             std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{7}));
-      }
+    auto listener_request_connection = listener.connect({
+        .request_received = [&](const auto& context,
+                                auto) {
+          auto reply = context.reply;
+          if (++requests > 1) {
+            listener.async_reply(reply,
+                                 std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{7}));
+          }
+        },
     });
 
     pqrs::osx::xpc::client client(dispatcher,
@@ -1064,12 +1151,14 @@ int main() {
                                           .endpoint = start_listener(listener),
                                       },
                                   }));
-    auto client_peer_ready_connection = client.peer_ready.connect([&](const auto& context) {
-      auto id = context.id;
-      client_peer = id;
-    });
-    auto client_peer_interrupted_connection = client.peer_interrupted.connect([&](auto) {
-      ++interruptions;
+    auto client_connection = client.connect({
+        .peer_ready = [&](const auto& context) {
+          auto id = context.id;
+          client_peer = id;
+        },
+        .peer_interrupted = [&](auto) {
+          ++interruptions;
+        },
     });
 
     client.async_start();
@@ -1137,20 +1226,21 @@ int main() {
                 .endpoint = start_listener(listener),
             },
         }));
-    auto client_peer_ready_connection = client.peer_ready.connect([&](const auto&) {
-      ++admitted;
-    });
-    auto client_recovery_required_connection = client.client_recovery_required.connect([&](const auto& request) {
-      expect(request.error == make_error_code(errc::signature_rejected));
-      expect(request.recommended_action == client_recovery_action::recreate_client_after_peer_update);
-      ++terminations;
-    });
-    auto client_peer_invalidated_connection = client.peer_invalidated.connect([&](const auto& context,
-                                                                                  const auto& error) {
-      if (error == make_error_code(errc::signature_rejected)) {
-        rejected_identity_absent = !context.identity.has_value();
-        ++rejected;
-      }
+    auto client_connection = client.connect({
+        .client_recovery_required = [&](const auto& request) {
+          expect(request.error == make_error_code(errc::signature_rejected));
+          expect(request.recommended_action == client_recovery_action::recreate_client_after_peer_update);
+          ++terminations;
+        },
+        .peer_ready = [&](const auto&) {
+          ++admitted;
+        },
+        .peer_invalidated = [&](const auto& context, const auto& error) {
+          if (error == make_error_code(errc::signature_rejected)) {
+            rejected_identity_absent = !context.identity.has_value();
+            ++rejected;
+          }
+        },
     });
 
     // Verify signature rejection is reported once and the client never admits the peer.
@@ -1182,12 +1272,13 @@ int main() {
             },
             .listener_parameters = {},
         }));
-    auto listener_peer_ready_connection = listener.peer_ready.connect([&](const auto&) {
-      ++admitted;
-    });
-    auto listener_request_received_connection = listener.request_received.connect([&](const auto& context,
-                                                                                      auto) {
-      ++requests;
+    auto listener_connection = listener.connect({
+        .peer_ready = [&](const auto&) {
+          ++admitted;
+        },
+        .request_received = [&](const auto& context, auto) {
+          ++requests;
+        },
     });
 
     pqrs::osx::xpc::client client(dispatcher,
@@ -1200,8 +1291,10 @@ int main() {
                                           .endpoint = start_listener(listener),
                                       },
                                   }));
-    auto client_connection_retry_scheduled_connection = client.connection_retry_scheduled.connect([&](const auto&) {
-      ++connection_failures;
+    auto client_connection = client.connect({
+        .connection_retry_scheduled = [&](const auto&) {
+          ++connection_failures;
+        },
     });
 
     // Verify the client observes failure and the listener admits no peer or request.
@@ -1227,13 +1320,15 @@ int main() {
                                           },
                                           .listener_parameters = {},
                                       }));
-    auto listener_started_connection = listener.listener_started.connect([&] {
-      ++bound;
-    });
-    auto listener_recovery_required_connection = listener.listener_recovery_required.connect([&](const auto& request) {
-      expect(request.error == make_error_code(errc::invalid_signing_requirement));
-      expect(request.recommended_action == listener_recovery_action::correct_configuration);
-      ++failed;
+    auto listener_connection = listener.connect({
+        .listener_started = [&] {
+          ++bound;
+        },
+        .listener_recovery_required = [&](const auto& request) {
+          expect(request.error == make_error_code(errc::invalid_signing_requirement));
+          expect(request.recommended_action == listener_recovery_action::correct_configuration);
+          ++failed;
+        },
     });
 
     // Startup must fail rather than silently accepting connections without the requirement.
@@ -1259,10 +1354,12 @@ int main() {
                 .service_name = "org.pqrs.cpp-osx-xpc.unregistered-test",
             },
         }));
-    auto listener_recovery_required_connection = listener.listener_recovery_required.connect([&](const auto& request) {
-      expect(request.error == make_error_code(errc::connection_invalid));
-      expect(request.recommended_action == listener_recovery_action::restart_process);
-      ++terminated;
+    auto listener_connection = listener.connect({
+        .listener_recovery_required = [&](const auto& request) {
+          expect(request.error == make_error_code(errc::connection_invalid));
+          expect(request.recommended_action == listener_recovery_action::restart_process);
+          ++terminated;
+        },
     });
 
     listener.async_start();
@@ -1292,10 +1389,12 @@ int main() {
                 .endpoint = start_listener(listener),
             },
         }));
-    auto client_recovery_required_connection = client.client_recovery_required.connect([&](const auto& request) {
-      expect(request.error == make_error_code(errc::invalid_signing_requirement));
-      expect(request.recommended_action == client_recovery_action::correct_configuration);
-      ++failures;
+    auto client_connection = client.connect({
+        .client_recovery_required = [&](const auto& request) {
+          expect(request.error == make_error_code(errc::invalid_signing_requirement));
+          expect(request.recommended_action == client_recovery_action::correct_configuration);
+          ++failures;
+        },
     });
 
     client.async_start();
@@ -1326,10 +1425,9 @@ int main() {
     expect(failures == 1);
   };
 
-  "signal exceptions report a terminal failure and allow deferred recreation"_test = [&] {
-    // Throw from listener_started and recreate the failed listener in a later dispatcher task.
-    std::atomic<int> failures{0};
-    std::atomic<bool> correct_error{false}, on_dispatcher{false}, restarted{false};
+  "signal exceptions allow remaining subscribers to run before recovery"_test = [&] {
+    std::atomic<int> failures{0}, started_observers{0}, failing_recovery_observers{0};
+    std::atomic<bool> delivered_before_recovery{false}, correct_error{false}, on_dispatcher{false}, restarted{false};
 
     pqrs::osx::xpc::listener parent(dispatcher,
                                     listener_options({
@@ -1342,30 +1440,47 @@ int main() {
                                                                    .common_parameters = {},
                                                                    .listener_parameters = {},
                                                                }));
-    pqrs::signal_slot::scoped_connections listener_connections;
-    listener_connections.add(listener->listener_started.connect([] {
-      throw std::runtime_error("listener callback failed");
-    }));
-    listener_connections.add(listener->listener_recovery_required.connect([&](const listener_recovery_request& request) {
-      ++failures;
-      on_dispatcher = listener->dispatcher_thread();
-      correct_error = request.error == make_error_code(errc::unexpected_exception) &&
-                      request.recommended_action == listener_recovery_action::recreate_listener;
-      parent.enqueue_to_dispatcher([&] {
-        listener_connections.reset();
-        listener = std::make_unique<pqrs::osx::xpc::listener>(dispatcher,
-                                                              listener_options({
-                                                                  .common_parameters = {},
-                                                                  .listener_parameters = {},
-                                                              }));
-        listener_connections.add(listener->listener_started.connect([&] {
-          restarted = true;
-        }));
-        listener->async_start();
-      });
-    }));
+    auto throwing_recovery_connection = listener->connect({
+        .listener_recovery_required = [&](const auto&) {
+          ++failing_recovery_observers;
+          throw std::runtime_error("recovery observer failed");
+        },
+    });
+    pqrs::signal_slot::scoped_connection listener_connection;
+    listener_connection = listener->connect({
+        .listener_started = [] {
+          throw std::runtime_error("listener callback failed");
+        },
+        .listener_recovery_required = [&](const listener_recovery_request& request) {
+          ++failures;
+          delivered_before_recovery = started_observers == 1;
+          on_dispatcher = listener->dispatcher_thread();
+          correct_error = request.error == make_error_code(errc::unexpected_exception) &&
+                          request.recommended_action == listener_recovery_action::recreate_listener;
+          parent.enqueue_to_dispatcher([&] {
+            listener_connection.reset();
+            listener = std::make_unique<pqrs::osx::xpc::listener>(dispatcher,
+                                                                  listener_options({
+                                                                      .common_parameters = {},
+                                                                      .listener_parameters = {},
+                                                                  }));
+            listener_connection = listener->connect({
+                .listener_started = [&] {
+                  restarted = true;
+                },
+            });
+            listener->async_start();
+          });
+        },
+    });
 
-    // Verify one terminal error on the dispatcher thread and successful deferred recreation.
+    auto started_observer = listener->connect({
+        .listener_started = [&] {
+          ++started_observers;
+        },
+    });
+
+    // The recovery handler still runs if an earlier recovery observer throws.
     listener->async_start();
 
     expect(wait_for("the recreated listener to start", [&] {
@@ -1373,6 +1488,9 @@ int main() {
     })) << fatal;
 
     expect(failures == 1);
+    expect(started_observers == 1);
+    expect(failing_recovery_observers == 1);
+    expect(delivered_before_recovery.load());
     expect(correct_error.load());
     expect(on_dispatcher.load());
   };
@@ -1388,11 +1506,13 @@ int main() {
                                           .common_parameters = {},
                                           .listener_parameters = {},
                                       }));
-    auto listener_request_received_connection = listener.request_received.connect([&](const auto& context,
-                                                                                      auto data) {
-      auto token = context.reply;
-      listener.async_reply(token,
-                           data);
+    auto listener_request_connection = listener.connect({
+        .request_received = [&](const auto& context,
+                                auto data) {
+          auto token = context.reply;
+          listener.async_reply(token,
+                               data);
+        },
     });
 
     pqrs::osx::xpc::client client(dispatcher,
@@ -1402,14 +1522,16 @@ int main() {
                                           .endpoint = start_listener(listener),
                                       },
                                   }));
-    auto client_peer_ready_connection = client.peer_ready.connect([&](const auto& context) {
-      auto id = context.id;
-      client_peer = id;
-    });
-    auto client_recovery_required_connection = client.client_recovery_required.connect([&](const client_recovery_request& request) {
-      correct_error = request.error == make_error_code(errc::unexpected_exception) &&
-                      request.recommended_action == client_recovery_action::recreate_client;
-      ++failures;
+    auto client_connection = client.connect({
+        .client_recovery_required = [&](const client_recovery_request& request) {
+          correct_error = request.error == make_error_code(errc::unexpected_exception) &&
+                          request.recommended_action == client_recovery_action::recreate_client;
+          ++failures;
+        },
+        .peer_ready = [&](const auto& context) {
+          auto id = context.id;
+          client_peer = id;
+        },
     });
 
     client.async_start();
@@ -1446,10 +1568,12 @@ int main() {
                                       .common_parameters = {},
                                       .client_parameters = {},
                                   }));
-    auto client_recovery_required_connection = client.client_recovery_required.connect([&](const client_recovery_request& request) {
-      expect(request.error == make_error_code(errc::unexpected_exception));
-      expect(request.recommended_action == client_recovery_action::recreate_client);
-      ++failures;
+    auto client_connection = client.connect({
+        .client_recovery_required = [&](const client_recovery_request& request) {
+          expect(request.error == make_error_code(errc::unexpected_exception));
+          expect(request.recommended_action == client_recovery_action::recreate_client);
+          ++failures;
+        },
     });
 
     // Throw from a not-ready completion and verify that this path also reports the exception once.
@@ -1498,9 +1622,11 @@ int main() {
                                           },
                                           .listener_parameters = {},
                                       }));
-    auto listener_request_received_connection = listener.request_received.connect([&](const auto& context,
-                                                                                      auto) {
-      ++requests;
+    auto listener_request_connection = listener.connect({
+        .request_received = [&](const auto& context,
+                                auto) {
+          ++requests;
+        },
     });
 
     pqrs::osx::xpc::client client(dispatcher,
@@ -1512,15 +1638,17 @@ int main() {
                                           .endpoint = start_listener(listener),
                                       },
                                   }));
-    auto client_peer_ready_connection = client.peer_ready.connect([&](const auto& context) {
-      auto id = context.id;
-      client_peer = id;
-    });
-    auto client_recovery_required_connection = client.client_recovery_required.connect([&](const client_recovery_request& request) {
-      on_dispatcher = client.dispatcher_thread();
-      generic_error = request.error == make_error_code(errc::unexpected_exception) &&
-                      request.recommended_action == client_recovery_action::recreate_client;
-      ++failures;
+    auto client_connection = client.connect({
+        .client_recovery_required = [&](const client_recovery_request& request) {
+          on_dispatcher = client.dispatcher_thread();
+          generic_error = request.error == make_error_code(errc::unexpected_exception) &&
+                          request.recommended_action == client_recovery_action::recreate_client;
+          ++failures;
+        },
+        .peer_ready = [&](const auto& context) {
+          auto id = context.id;
+          client_peer = id;
+        },
     });
 
     client.async_start();

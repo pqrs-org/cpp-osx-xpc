@@ -47,19 +47,19 @@ int main() {
                                           },
                                           .listener_parameters = {},
                                       }));
-    auto listener_started_connection = listener.listener_started.connect([&] {
-      finish_listener(true);
-    });
-
-    auto listener_recovery_required_connection = listener.listener_recovery_required.connect([&](const auto& request) {
-      std::cerr << "Listener recovery required: " << request.error.message() << '\n';
-      finish_listener(false);
-    });
-    auto listener_request_received_connection = listener.request_received.connect([&](const auto& context,
-                                                                                      auto data) {
-      auto reply = context.reply;
-      listener.async_reply(reply,
-                           data);
+    auto listener_connection = listener.connect({
+        .listener_started = [&] {
+          finish_listener(true);
+        },
+        .listener_recovery_required = [&](const auto& request) {
+          std::cerr << "Listener recovery required: " << request.error.message() << '\n';
+          finish_listener(false);
+        },
+        .request_received = [&](const auto& context, auto data) {
+          auto reply = context.reply;
+          listener.async_reply(reply,
+                               data);
+        },
     });
     listener.async_start();
     if (listener_future.wait_for(5s) != std::future_status::ready ||
@@ -77,35 +77,37 @@ int main() {
                                           .endpoint = listener.copy_endpoint(),
                                       },
                                   }));
-    auto client_recovery_required_connection = client.client_recovery_required.connect([&](const auto& request) {
-      std::cerr << "Client recovery required: " << request.error.message() << '\n';
-      finish(1);
-    });
-    auto client_connection_retry_scheduled_connection = client.connection_retry_scheduled.connect([&](const auto& error) {
-      std::cerr << "Connection retry scheduled: " << error.message() << '\n';
-      finish(1);
-    });
-    auto client_peer_ready_connection = client.peer_ready.connect([&](const auto& context) {
-      auto id = context.id;
-      const std::string message = "Hello from cpp-osx-xpc!";
-      auto data = std::make_shared<const std::vector<uint8_t>>(message.begin(),
-                                                               message.end());
-      client.async_request({
-          .id = id,
-          .data = data,
-          .completion = [&, message](auto reply) {
-            if (!reply) {
-              std::cerr << "Request failed: " << reply.error().message() << '\n';
-              finish(1);
-            } else if (std::string((*reply)->begin(), (*reply)->end()) != message) {
-              std::cerr << "Unexpected echo reply\n";
-              finish(1);
-            } else {
-              std::cout << "Echo reply: " << message << '\n';
-              finish(0);
-            }
-          },
-      });
+    auto client_connection = client.connect({
+        .client_recovery_required = [&](const auto& request) {
+          std::cerr << "Client recovery required: " << request.error.message() << '\n';
+          finish(1);
+        },
+        .connection_retry_scheduled = [&](const auto& error) {
+          std::cerr << "Connection retry scheduled: " << error.message() << '\n';
+          finish(1);
+        },
+        .peer_ready = [&](const auto& context) {
+          auto id = context.id;
+          const std::string message = "Hello from cpp-osx-xpc!";
+          auto data = std::make_shared<const std::vector<uint8_t>>(message.begin(),
+                                                                   message.end());
+          client.async_request({
+              .id = id,
+              .data = data,
+              .completion = [&, message](auto reply) {
+                if (!reply) {
+                  std::cerr << "Request failed: " << reply.error().message() << '\n';
+                  finish(1);
+                } else if (std::string((*reply)->begin(), (*reply)->end()) != message) {
+                  std::cerr << "Unexpected echo reply\n";
+                  finish(1);
+                } else {
+                  std::cout << "Echo reply: " << message << '\n';
+                  finish(0);
+                }
+              },
+          });
+        },
     });
     client.async_start();
 
