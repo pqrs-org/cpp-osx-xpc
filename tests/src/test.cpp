@@ -14,6 +14,16 @@
 using namespace std::chrono_literals;
 using namespace pqrs::osx::xpc;
 
+namespace pqrs::osx::xpc::impl {
+class transport_test_access final {
+public:
+  template <typename Options>
+  static void enqueue(transport<Options>& value, dispatch_block_t block) {
+    dispatch_async(value.queue_, block);
+  }
+};
+} // namespace pqrs::osx::xpc::impl
+
 namespace {
 template <typename T>
 concept has_listener_api = requires(T& value) {
@@ -29,6 +39,11 @@ concept has_client_api = requires(T& value) {
   value.connect({.client_recovery_required = [](const auto&) {}});
   value.connect({.connection_retry_scheduled = [](const auto&) {}});
 };
+
+static_assert(std::is_same_v<decltype(std::declval<client&>().async_send(
+                                 std::declval<peer_id>(),
+                                 std::declval<pqrs::not_null_shared_ptr_t<const std::vector<uint8_t>>>())),
+                             bool>);
 
 // Keep role-specific APIs and options unavailable on the other transport role.
 static_assert(has_listener_api<listener> &&
@@ -59,7 +74,8 @@ bool wait_for(std::string_view description,
   return true;
 }
 
-object start_listener(listener& listener) {
+template <typename Listener>
+object start_listener(Listener& listener) {
   // Wait for listener startup before handing its anonymous endpoint to a client.
   auto ready = std::make_shared<std::promise<void>>();
   auto future = ready->get_future();
@@ -505,8 +521,8 @@ int main() {
           request_peer_euid = context.peer.identity->get_euid();
           listener.async_reply(request,
                                data);
-          listener.async_send(id,
-                              std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{4, 3, 2, 1}));
+          expect(listener.async_send(id,
+                                     std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{4, 3, 2, 1})));
         },
     });
 
@@ -899,6 +915,148 @@ int main() {
     }));
 
     expect(retried.load());
+  };
+
+  "send submission congestion invalidates only the affected XPC peer"_test = [&] {
+    for (bool listener_congested : {false, true}) {
+      const common_options::parameters limits{
+          .tick_interval = 20ms,
+          .max_pending_send_count = 1,
+          .max_pending_send_bytes = 2,
+      };
+      const common_options::parameters normal{.tick_interval = 20ms};
+      std::atomic<peer_id> client_peer = 0;
+      std::atomic<peer_id> server_target = 0;
+      std::atomic<peer_id> server_other = 0;
+      std::atomic<peer_id> other_peer = 0;
+      std::atomic_size_t ready_count = 0;
+      std::atomic_size_t other_ready_count = 0;
+      std::atomic_size_t overflow_errors = 0;
+      std::atomic_size_t recovered_messages = 0;
+      std::atomic_size_t unrelated_messages = 0;
+
+      impl::transport<listener_options> listener(dispatcher,
+                                                 listener_options(listener_congested ? limits : normal));
+      auto listener_subscription = listener.connect({
+          .peer_ready = [&](const auto& context) {
+            if (server_target == 0) {
+              server_target = context.id;
+            } else if (server_other == 0) {
+              server_other = context.id;
+            }
+          },
+          .peer_invalidated = [&](const auto& context, const auto& error) {
+            if (listener_congested && context.id == server_target && error == make_error_code(errc::send_queue_full)) {
+              ++overflow_errors;
+            }
+          },
+          .message_received = [&](const auto& context, const auto& data) {
+            if (*data == std::vector<uint8_t>{42}) {
+              ++recovered_messages;
+            }
+            if (context.id == server_other && *data == std::vector<uint8_t>{43}) {
+              ++unrelated_messages;
+            }
+          },
+      });
+
+      const auto endpoint = start_listener(listener);
+      impl::transport<client_options> target(
+          dispatcher, client_options({
+                          .common_parameters = listener_congested ? normal : limits,
+                          .client_parameters = {.reconnect_interval = 20ms, .endpoint = endpoint},
+                      }));
+      client other(dispatcher, client_options({.common_parameters = normal,
+                                               .client_parameters = {.reconnect_interval = 20ms, .endpoint = endpoint}}));
+      auto target_subscription = target.connect({
+          .peer_ready = [&](const auto& context) {
+            client_peer = context.id;
+            ++ready_count;
+          },
+          .peer_invalidated = [&](const auto&, const auto& error) {
+            if (!listener_congested && error == make_error_code(errc::send_queue_full)) {
+              ++overflow_errors;
+            }
+          },
+      });
+      auto other_subscription = other.connect({
+          .peer_ready = [&](const auto& context) {
+            other_peer = context.id;
+            ++other_ready_count;
+          },
+      });
+      target.async_start();
+      expect(wait_for("the target XPC peer", [&] {
+        return ready_count == 1 && server_target != 0;
+      })) << fatal;
+      other.async_start();
+      expect(wait_for("the other XPC peer", [&] {
+        return other_ready_count == 1 && server_other != 0;
+      })) << fatal;
+      const auto server_id = server_target.load();
+      const auto client_id = client_peer.load();
+
+      auto request = [&](std::vector<uint8_t> payload, completion callback) {
+        auto data = std::make_shared<const std::vector<uint8_t>>(std::move(payload));
+        if (listener_congested) {
+          listener.async_request({server_id, data, std::move(callback)});
+        } else {
+          target.async_request({client_id, data, std::move(callback)});
+        }
+      };
+      auto check_error = [&](std::vector<uint8_t> payload) {
+        auto promise = std::make_shared<std::promise<std::error_code>>();
+        auto result = promise->get_future();
+        request(std::move(payload), [promise](auto response) {
+          promise->set_value(response ? std::error_code{} : response.error());
+        });
+        return result;
+      };
+
+      auto send = [&](std::vector<uint8_t> payload) {
+        auto data = std::make_shared<const std::vector<uint8_t>>(std::move(payload));
+        return listener_congested ? listener.async_send(server_id, data) : target.async_send(client_id, data);
+      };
+      expect(!send({1, 2, 3}));
+      auto too_large = check_error({1, 2, 3});
+      expect(too_large.wait_for(3s) == std::future_status::ready) << fatal;
+      expect(too_large.get() == make_error_code(errc::send_queue_full));
+      expect(overflow_errors == 0);
+
+      auto queue_blocked = std::make_shared<std::promise<void>>();
+      std::promise<void> release_queue;
+      auto released = std::make_shared<std::future<void>>(release_queue.get_future());
+      dispatch_block_t block = ^{
+        queue_blocked->set_value();
+        released->wait();
+      };
+      if (listener_congested) {
+        impl::transport_test_access::enqueue(listener, block);
+      } else {
+        impl::transport_test_access::enqueue(target, block);
+      }
+      queue_blocked->get_future().wait();
+
+      auto admitted = check_error({1, 2});
+      expect(!send({3}));
+      auto rejected = check_error({3});
+      release_queue.set_value();
+
+      expect(rejected.wait_for(3s) == std::future_status::ready) << fatal;
+      expect(rejected.get() == make_error_code(errc::send_queue_full));
+      expect(admitted.wait_for(3s) == std::future_status::ready) << fatal;
+      expect(admitted.get() == make_error_code(errc::send_queue_full));
+      expect(wait_for("the reconnected XPC peer", [&] {
+        return ready_count == 2 && overflow_errors == 1;
+      })) << fatal;
+
+      expect(target.async_send(client_peer, std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{42})));
+      expect(other.async_send(other_peer, std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{43})));
+      expect(wait_for("messages on both XPC connections", [&] {
+        return recovered_messages == 1 && unrelated_messages == 1;
+      }));
+      expect(other_ready_count == 1);
+    }
   };
 
   "oversized incoming payload is rejected before application dispatch"_test = [&] {
@@ -1668,8 +1826,8 @@ int main() {
       return failures != 0;
     })) << fatal;
 
-    client.async_send(client_peer,
-                      std::make_shared<const std::vector<uint8_t>>());
+    static_cast<void>(client.async_send(client_peer,
+                                        std::make_shared<const std::vector<uint8_t>>()));
 
     client.async_start();
 

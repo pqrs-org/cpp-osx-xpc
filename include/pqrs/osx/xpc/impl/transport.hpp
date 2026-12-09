@@ -15,6 +15,7 @@
 #include "../reply_token.hpp"
 #include "../request_context.hpp"
 #include "../types.hpp"
+#include "send_submission_queue.hpp"
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -93,6 +94,8 @@ struct transport_handlers<client_options> final {
 
 template <typename Options>
 class transport : public pqrs::dispatcher::extra::dispatcher_client {
+  friend class transport_test_access;
+
   pqrs::dispatcher::extra::dispatcher_client_constructor_exception_guard constructor_guard_{*this};
 
 public:
@@ -146,7 +149,7 @@ public:
           if constexpr (is_listener()) {
             role_storage_.listener.cancel();
           }
-          peers_.clear();
+          clear_peers();
         });
 
     dispatch_release(queue_);
@@ -189,11 +192,22 @@ public:
   // the calling thread. Exceptions during queued work are reported asynchronously.
   // Send operations retain the payload until queued work completes.
   // Callers must not mutate it through another shared reference.
-  void async_send(peer_id id,
-                  pqrs::not_null_shared_ptr_t<const std::vector<uint8_t>> data) {
+  // Returns true when the local queue accepts the submission. Delivery to
+  // the peer is asynchronous.
+  [[nodiscard]] bool async_send(peer_id id,
+                                pqrs::not_null_shared_ptr_t<const std::vector<uint8_t>> data) {
+    auto admission = send_submissions_.reserve(data->size());
+    if (!admission.reserved) {
+      if (admission.congested) {
+        async_invalidate_congested_peer(id);
+      }
+      return false;
+    }
+
     dispatch_async(
         queue_,
         ^{
+          static_cast<void>(admission.reserved);
           run_guarded([&] {
             if (auto peer = peers_.find(id);
                 peer &&
@@ -213,6 +227,7 @@ public:
             }
           });
         });
+    return true;
   }
 
   struct async_request_parameters final {
@@ -221,10 +236,24 @@ public:
     pqrs::osx::xpc::completion completion;
   };
 
+  // Reports submission rejection as errc::send_queue_full through the
+  // completion on the dispatcher. A separate per-peer limit of 128 requests
+  // awaiting replies reports errc::too_many_requests through that completion.
   void async_request(async_request_parameters parameters) {
+    auto admission = send_submissions_.reserve(parameters.data->size());
+    if (!admission.reserved) {
+      if (admission.congested) {
+        async_invalidate_congested_peer(parameters.id);
+      }
+      complete(std::move(parameters.completion),
+               std::unexpected(make_error_code(errc::send_queue_full)));
+      return;
+    }
+
     dispatch_async(
         queue_,
         ^{
+          static_cast<void>(admission.reserved);
           run_guarded([&] {
             auto peer = peers_.find(parameters.id);
             if (!peer ||
@@ -255,9 +284,18 @@ public:
 
   void async_reply(reply_token token,
                    pqrs::not_null_shared_ptr_t<const std::vector<uint8_t>> data) {
+    auto admission = send_submissions_.reserve(data->size());
+    if (!admission.reserved) {
+      if (admission.congested) {
+        async_invalidate_congested_peer(token.state_->peer, &token.state_->session);
+      }
+      return;
+    }
+
     dispatch_async(
         queue_,
         ^{
+          static_cast<void>(admission.reserved);
           run_guarded([&] {
             auto& state = *token.state_;
 
@@ -302,6 +340,29 @@ public:
   }
 
 private:
+  void async_invalidate_congested_peer(peer_id id,
+                                       const std::weak_ptr<peer::session_identity>* reply_session = nullptr) {
+    auto session = send_submissions_.schedule_invalidation(id, reply_session);
+    if (session.expired()) {
+      return;
+    }
+
+    dispatch_async(
+        queue_,
+        ^{
+          run_guarded([&] {
+            if (auto peer = peers_.find(id); peer && peer->matches_session(session)) {
+              invalidate(id, errc::send_queue_full);
+            }
+          });
+        });
+  }
+
+  void clear_peers() {
+    send_submissions_.clear();
+    peers_.clear();
+  }
+
   enum class message_type : uint64_t {
     hello = 1,
     hello_reply,
@@ -356,7 +417,7 @@ private:
       if constexpr (is_listener()) {
         role_storage_.listener.cancel();
       }
-      peers_.clear();
+      clear_peers();
 
       enqueue_to_dispatcher([this] {
         try {
@@ -423,7 +484,7 @@ private:
 
     stopped_ = true;
     role_storage_.listener.cancel();
-    peers_.clear();
+    clear_peers();
 
     listener_recovery_request request{
         .error = make_error_code(error),
@@ -452,7 +513,7 @@ private:
                  error);
     }
 
-    peers_.clear();
+    clear_peers();
 
     client_recovery_request request{
         .error = make_error_code(error),
@@ -743,6 +804,7 @@ private:
       return;
     }
 
+    send_submissions_.mark_ready(id, peer.get_session());
     auto context = peer.make_context(id);
     enqueue_notification([this, context] {
       notify<&handlers::peer_ready>(context);
@@ -1019,6 +1081,7 @@ private:
         return;
       }
 
+      send_submissions_.remove(id);
       fail_all_pending_requests(*found_peer,
                                 reason);
 
@@ -1110,6 +1173,8 @@ private:
   const pqrs::not_null_shared_ptr_t<notification_signal> notifications_ = std::make_shared<notification_signal>();
   [[no_unique_address]] transport_role_storage<Options> role_storage_;
   peers peers_;
+  send_submission_queue send_submissions_{options_.common_parameters.max_pending_send_count,
+                                          options_.common_parameters.max_pending_send_bytes};
   uint64_t next_request_id_{0};
   std::chrono::steady_clock::time_point reconnect_at_{};
 };
