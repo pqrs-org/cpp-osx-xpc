@@ -282,16 +282,26 @@ public:
         });
   }
 
-  void async_reply(reply_token token,
+  // Returns true when the local queue accepts a reply for this session.
+  // A reply rejected by the queue does not consume the token, so the caller
+  // can try a smaller reply if the session remains active.
+  bool async_reply(reply_token token,
                    pqrs::not_null_shared_ptr_t<const std::vector<uint8_t>> data) {
+    auto& state = *token.state_;
+    std::lock_guard lock(state.submission_mutex);
+    if (state.submitted || !send_submissions_.matches_ready_session(state.peer, state.session)) {
+      return false;
+    }
+
     auto admission = send_submissions_.reserve(data->size());
     if (!admission.reserved) {
       if (admission.congested) {
-        async_invalidate_congested_peer(token.state_->peer, &token.state_->session);
+        async_invalidate_congested_peer(state.peer, &state.session);
       }
-      return;
+      return false;
     }
 
+    state.submitted = true;
     dispatch_async(
         queue_,
         ^{
@@ -326,6 +336,7 @@ public:
             }
           });
         });
+    return true;
   }
 
   void async_cancel_peer(peer_id id) {
@@ -885,11 +896,7 @@ private:
     }
 
     if (reply) {
-      auto token = reply_token(reply_token::state{
-          .reply_dictionary = std::move(*reply),
-          .peer = id,
-          .session = target_peer.get_session(),
-      });
+      auto token = reply_token(std::move(*reply), id, target_peer.get_session());
 
       auto context = request_context{
           .peer = target_peer.make_context(id),

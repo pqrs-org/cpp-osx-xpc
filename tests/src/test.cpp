@@ -1059,6 +1059,93 @@ int main() {
     }
   };
 
+  "rejected replies can be retried and duplicate replies do not invalidate a congested peer"_test = [&] {
+    auto payload = [](std::initializer_list<uint8_t> bytes) {
+      return std::make_shared<const std::vector<uint8_t>>(bytes);
+    };
+
+    std::atomic<peer_id> listener_peer{0};
+    std::atomic<peer_id> client_peer{0};
+    std::atomic<unsigned int> invalidations{0};
+    std::atomic<bool> received_after_congestion{false};
+    std::promise<reply_token> saved_token;
+
+    impl::transport<listener_options> listener(
+        dispatcher, listener_options(common_options::parameters{
+                        .max_pending_send_count = 1,
+                        .max_pending_send_bytes = 2,
+                    }));
+    auto listener_subscription = listener.connect({
+        .peer_ready = [&](const auto& context) {
+          listener_peer = context.id;
+        },
+        .peer_invalidated = [&](const auto&, const auto&) {
+          ++invalidations;
+        },
+        .request_received = [&](const auto& context, const auto&) {
+          expect(!listener.async_reply(context.reply, payload({1, 2, 3})));
+          expect(listener.async_reply(context.reply, payload({42})));
+          expect(!listener.async_reply(context.reply, payload({99})));
+          saved_token.set_value(context.reply);
+        },
+    });
+
+    client client(dispatcher, client_options({
+                                  .client_parameters = {.reconnect_interval = 10s, .endpoint = start_listener(listener)},
+                              }));
+    auto client_subscription = client.connect({
+        .peer_ready = [&](const auto& context) {
+          client_peer = context.id;
+        },
+        .message_received = [&](const auto&, const auto& data) {
+          if (*data == std::vector<uint8_t>{44}) {
+            received_after_congestion = true;
+          }
+        },
+    });
+    client.async_start();
+    expect(wait_for("the reply admission peers to become ready", [&] {
+      return listener_peer != 0 && client_peer != 0;
+    })) << fatal;
+
+    auto completion = std::make_shared<std::promise<bool>>();
+    auto completed = completion->get_future();
+    client.async_request({
+        .id = client_peer,
+        .data = payload({1}),
+        .completion = [completion](auto result) {
+          completion->set_value(result && **result == std::vector<uint8_t>{42});
+        },
+    });
+    expect(completed.wait_for(3s) == std::future_status::ready) << fatal;
+    expect(completed.get());
+    auto token = saved_token.get_future().get();
+
+    auto blocked = std::make_shared<std::promise<void>>();
+    std::promise<void> release_queue;
+    auto released = std::make_shared<std::future<void>>(release_queue.get_future());
+    impl::transport_test_access::enqueue(listener, ^{
+      blocked->set_value();
+      released->wait();
+    });
+    blocked->get_future().wait();
+    const bool admitted = listener.async_send(listener_peer, payload({43}));
+    const bool duplicate_admitted = listener.async_reply(token, payload({99}));
+    release_queue.set_value();
+
+    expect(admitted);
+    expect(!duplicate_admitted);
+    auto drained = std::make_shared<std::promise<void>>();
+    auto drained_future = drained->get_future();
+    impl::transport_test_access::enqueue(listener, ^{ drained->set_value(); });
+    expect(drained_future.wait_for(3s) == std::future_status::ready) << fatal;
+    expect(listener.async_send(listener_peer, payload({44})));
+    expect(wait_for("the peer to receive a message after the duplicate reply", [&] {
+      return received_after_congestion.load();
+    }));
+    expect(invalidations == 0);
+  };
+
   "oversized incoming payload is rejected before application dispatch"_test = [&] {
     // Give the client a larger limit so it can send a payload the listener must reject.
     std::atomic<peer_id> client_peer{0};

@@ -83,6 +83,17 @@ public:
     usage_->ready_sessions.clear();
   }
 
+  [[nodiscard]] bool matches_ready_session(peer_id id, const std::weak_ptr<peer::session_identity>& expected) const {
+    std::lock_guard lock(usage_->mutex);
+    const auto it = usage_->ready_sessions.find(id);
+    if (it == usage_->ready_sessions.end()) {
+      return false;
+    }
+
+    const auto session = expected.lock();
+    return session && it->second.session.lock() == session;
+  }
+
   // Coalesce repeated failures and refuse to close another session for a stale reply.
   [[nodiscard]] std::weak_ptr<peer::session_identity> schedule_invalidation(
       peer_id id, const std::weak_ptr<peer::session_identity>* reply_session) {
