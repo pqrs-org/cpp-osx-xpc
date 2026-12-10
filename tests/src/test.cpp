@@ -21,6 +21,14 @@ public:
   static void enqueue(transport<Options>& value, dispatch_block_t block) {
     dispatch_async(value.queue_, block);
   }
+  template <typename Options>
+  static bool has_peer(transport<Options>& value, peer_id id) {
+    __block bool result = false;
+    dispatch_sync(value.queue_, ^{
+      result = value.peers_.find(id) != nullptr;
+    });
+    return result;
+  }
 };
 } // namespace pqrs::osx::xpc::impl
 
@@ -407,6 +415,11 @@ int main() {
                                   .handshake = false,
                               });
 
+    value.add_pending_request(2, {.completion = {}, .deadline = now + 1s, .handshake = true});
+    expect(value.get_pending_application_request_count() == 1_u);
+    expect(value.take_pending_request(2).has_value());
+    expect(value.get_pending_application_request_count() == 1_u);
+
     // The first interruption replaces the session and clears the peer's
     // identity. A context copied before the transition retains its snapshot.
     expect(value.mark_connection_interrupted(now + 10ms));
@@ -424,6 +437,7 @@ int main() {
     expect(value.has_expired_pending_request(now + 1s));
     expect(value.take_pending_request(1).has_value());
     expect(!value.take_pending_request(1).has_value());
+    expect(value.get_pending_application_request_count() == 0_u);
 
     // Once requests are removed, retry only after the interruption delay and while not ready.
     expect(!value.can_retry_handshake(now));
@@ -1052,22 +1066,175 @@ int main() {
     }
   };
 
+  "XPC receive reservations span peers and disconnects"_test = [] {
+    pqrs::not_null_shared_ptr_t<std::atomic_size_t> total = std::make_shared<std::atomic_size_t>(0);
+    std::shared_ptr<const void> held;
+    {
+      peer first(connection{});
+      held = first.reserve_receive_slot(2, total, 2);
+      expect(static_cast<bool>(held));
+    }
+
+    peer second(connection{});
+    peer third(connection{});
+    auto second_delivery = second.reserve_receive_slot(2, total, 2);
+    expect(static_cast<bool>(second_delivery));
+    expect(!third.reserve_receive_slot(2, total, 2));
+
+    held.reset();
+    expect(static_cast<bool>(third.reserve_receive_slot(2, total, 2)));
+    second_delivery.reset();
+    expect(total->load() == 0_u);
+  };
+
+  "receive delivery overflow closes and reconnects the XPC connection"_test = [&] {
+    enum class delivery { message,
+                          request,
+                          reply };
+    for (auto mode : {delivery::message, delivery::request, delivery::reply}) {
+      const bool receiving_replies = mode == delivery::reply;
+      auto receiver_time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+      auto receiver_dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(receiver_time_source);
+      // Exercise the total limit for messages and replies, and the peer limit for requests.
+      const common_options::parameters limited = mode == delivery::request
+                                                     ? common_options::parameters{.tick_interval = 20ms, .max_pending_receive_count = 1}
+                                                     : common_options::parameters{.tick_interval = 20ms, .max_total_pending_receive_count = 1};
+      const common_options::parameters normal{.tick_interval = 20ms};
+      std::atomic<peer_id> listener_peer = 0, client_peer = 0;
+      std::atomic_size_t listener_ready = 0, client_ready = 0;
+      std::atomic_size_t received = 0, invalidated = 0, overflow_completions = 0;
+      std::vector<reply_token> held_replies;
+      const auto data = std::make_shared<const std::vector<uint8_t>>(1, 42);
+      auto overflow = [&](const auto&, const auto& error) {
+        if (error == make_error_code(errc::receive_queue_full)) {
+          ++invalidated;
+        }
+      };
+
+      impl::transport<listener_options> listener(
+          receiving_replies ? dispatcher : receiver_dispatcher,
+          listener_options(receiving_replies ? normal : limited));
+      auto listener_subscription = listener.connect({
+          .peer_ready = [&](const auto& context) {
+            listener_peer = context.id;
+            ++listener_ready;
+          },
+          .peer_invalidated = overflow,
+          .message_received = [&](const auto&, const auto&) {
+            ++received;
+          },
+          .request_received = [&](const auto& context, auto data) {
+            if (receiving_replies) {
+              expect(listener.async_reply(context.reply, data) == submission_result::accepted);
+            } else {
+              held_replies.push_back(context.reply);
+              ++received;
+            }
+          },
+      });
+      impl::transport<client_options> client(
+          receiving_replies ? receiver_dispatcher : dispatcher,
+          client_options({
+              .common_parameters = receiving_replies ? limited : normal,
+              .client_parameters = {.reconnect_interval = 20ms, .endpoint = start_listener(listener)},
+          }));
+      auto client_subscription = client.connect({
+          .peer_ready = [&](const auto& context) {
+            client_peer = context.id;
+            ++client_ready;
+          },
+          .peer_invalidated = overflow,
+      });
+      client.async_start();
+      expect(wait_for("both XPC peers before testing receive overflow", [&] {
+        return listener_ready == 1 && client_ready == 1;
+      })) << fatal;
+
+      auto submit = [&] {
+        if (mode == delivery::message) {
+          return client.async_send(client_peer, data);
+        }
+        pqrs::osx::xpc::completion callback;
+        if (receiving_replies) {
+          callback = [&](auto result) {
+            if (result) {
+              expect(**result == *data);
+              ++received;
+            } else if (result.error() == make_error_code(errc::receive_queue_full)) {
+              ++overflow_completions;
+            } else {
+              expect(false) << "unexpected reply failure";
+            }
+          };
+        }
+        return client.async_request({client_peer, data, std::move(callback)});
+      };
+
+      expect(submit() == submission_result::accepted);
+      expect(wait_for("one delivery before blocking the receiver dispatcher", [&] {
+        return received == 1;
+      })) << fatal;
+
+      const auto previous_client = client_peer.load();
+      const auto previous_listener = listener_peer.load();
+      pqrs::dispatcher::extra::dispatcher_client blocker(receiver_dispatcher);
+      auto blocked = std::make_shared<std::promise<void>>();
+      std::promise<void> release;
+      auto released = std::make_shared<std::future<void>>(release.get_future());
+      blocker.enqueue_to_dispatcher([blocked, released] {
+        blocked->set_value();
+        released->wait();
+      });
+      blocked->get_future().wait();
+
+      expect(submit() == submission_result::accepted);
+      expect(submit() == submission_result::accepted);
+      const auto closed = wait_for("the transport to close while dispatcher delivery is stalled", [&] {
+        return receiving_replies
+                   ? !impl::transport_test_access::has_peer(client, previous_client)
+                   : !impl::transport_test_access::has_peer(listener, previous_listener);
+      });
+      expect(received == 1);
+      release.set_value();
+      blocker.detach_from_dispatcher();
+      expect(closed) << fatal;
+
+      // Native XPC can reuse the non-overflowing side's peer ID after interruption.
+      expect(wait_for("both peers to become ready after receive overflow", [&] {
+        return client_ready == 2 && listener_ready == 2;
+      })) << fatal;
+      expect(invalidated.load() == 1_u);
+      expect(received.load() == 2_u);
+      expect(overflow_completions.load() == (receiving_replies ? 1u : 0u));
+
+      expect(submit() == submission_result::accepted);
+      expect(wait_for("a delivery on the replacement XPC connection", [&] {
+        return received == 3;
+      }));
+    }
+  };
+
   "request capacity and submission deadlines invalidate the XPC peer"_test = [&] {
     for (bool expires_in_queue : {false, true}) {
       const auto expected_error = make_error_code(expires_in_queue ? errc::request_timeout
                                                                    : errc::too_many_requests);
       const auto timeout = expires_in_queue ? 250ms : 15s;
-      const size_t request_count = expires_in_queue ? 1 : 129;
+      constexpr size_t request_limit = 2;
+      const size_t request_count = expires_in_queue ? 1 : request_limit + 1;
       const auto held_payload = std::make_shared<const std::vector<uint8_t>>(1, 1);
       const auto echo_payload = std::make_shared<const std::vector<uint8_t>>(1, 42);
       std::vector<reply_token> held_replies;
-      std::atomic<peer_id> id = 0;
+      std::atomic<peer_id> id = 0, listener_peer_id = 0;
+      std::atomic_size_t disabled_completions = 0;
       std::atomic_size_t connections = 0, invalidations = 0, failed = 0, unexpected = 0;
       std::atomic_size_t expired_deliveries = 0;
       std::atomic_bool echo_received = false;
 
-      listener listener(dispatcher);
+      listener listener(dispatcher, listener_options({.max_pending_request_count = 0}));
       auto listener_subscription = listener.connect({
+          .peer_ready = [&](const auto& context) {
+            listener_peer_id = context.id;
+          },
           .request_received = [&](const auto& context, auto data) {
             if (*data == *held_payload) {
               if (expires_in_queue) {
@@ -1081,7 +1248,11 @@ int main() {
       });
       impl::transport<client_options> client(
           dispatcher, client_options({
-                          .common_parameters = {.request_timeout = timeout, .tick_interval = 20ms},
+                          .common_parameters = {
+                              .request_timeout = timeout,
+                              .tick_interval = 20ms,
+                              .max_pending_request_count = request_limit,
+                          },
                           .client_parameters = {.reconnect_interval = 20ms, .endpoint = start_listener(listener)},
                       }));
       auto client_subscription = client.connect({
@@ -1096,8 +1267,12 @@ int main() {
       });
       client.async_start();
       expect(wait_for("a ready XPC peer before testing request failures", [&] {
-        return connections == 1;
+        return connections == 1 && listener_peer_id != 0;
       })) << fatal;
+
+      expect(listener.async_request({listener_peer_id, echo_payload, [&](auto) {
+                                       ++disabled_completions;
+                                     }}) == submission_result::permanent_failure);
 
       const auto original_id = id.load();
       if (expires_in_queue) {
@@ -1132,6 +1307,7 @@ int main() {
         return failed == request_count && connections == 2 && invalidations == 1;
       })) << fatal;
       expect(unexpected.load() == 0_u);
+      expect(disabled_completions.load() == 0_u);
       expect(expired_deliveries.load() == 0_u);
       expect(id != original_id);
       expect(client.async_request({id, echo_payload, [&](auto result) {

@@ -221,8 +221,13 @@ public:
 
   // Only accepted requests invoke the completion. The deadline starts at
   // submission. Expiration before sending or while awaiting a reply closes
-  // the peer, as does reaching the per-peer limit of 128 pending requests.
+  // the peer, as does exceeding max_pending_request_count.
   [[nodiscard]] submission_result async_request(async_request_parameters parameters) {
+    const auto request_limit = options_.common_parameters.max_pending_request_count;
+    if (request_limit == 0) {
+      return submission_result::permanent_failure;
+    }
+
     const auto deadline = std::chrono::steady_clock::now() + options_.common_parameters.request_timeout;
     auto admission = reserve_submission(parameters.id, parameters.data->size());
     if (!admission.reserved) {
@@ -244,7 +249,7 @@ public:
                        std::unexpected(make_error_code(errc::request_timeout)));
               invalidate(parameters.id, errc::request_timeout);
 
-            } else if (peer->get_pending_request_count() >= 128) {
+            } else if (peer->get_pending_application_request_count() >= request_limit) {
               complete(parameters.completion,
                        std::unexpected(make_error_code(errc::too_many_requests)));
               invalidate(parameters.id, errc::too_many_requests);
@@ -883,6 +888,14 @@ private:
                                    target_peer);
     }
 
+    auto reservation = target_peer.reserve_receive_slot(options_.common_parameters.max_pending_receive_count,
+                                                        pending_receive_count_,
+                                                        options_.common_parameters.max_total_pending_receive_count);
+    if (!reservation) {
+      invalidate(id, errc::receive_queue_full);
+      return;
+    }
+
     if (reply) {
       auto token = reply_token(std::move(*reply), id, target_peer.get_session());
 
@@ -891,14 +904,16 @@ private:
           .reply = token,
       };
 
-      enqueue_notification([this, context, data] {
+      enqueue_notification([this, context, data, reservation = std::move(reservation)] {
+        static_cast<void>(reservation);
         notify<&handlers::request_received>(context,
                                             data);
       });
 
     } else {
       auto context = target_peer.make_context(id);
-      enqueue_notification([this, context, data] {
+      enqueue_notification([this, context, data, reservation = std::move(reservation)] {
+        static_cast<void>(reservation);
         notify<&handlers::message_received>(context,
                                             data);
       });
@@ -997,9 +1012,19 @@ private:
     if (request_state->handshake) {
       mark_ready_for_communication(id,
                                    *found_peer);
-    } else {
-      complete(request_state->completion,
-               pqrs::not_null_shared_ptr_t<const std::vector<uint8_t>>(data->data));
+    } else if (request_state->completion) {
+      auto reservation = found_peer->reserve_receive_slot(options_.common_parameters.max_pending_receive_count,
+                                                          pending_receive_count_,
+                                                          options_.common_parameters.max_total_pending_receive_count);
+      if (!reservation) {
+        complete(std::move(request_state->completion), std::unexpected(make_error_code(errc::receive_queue_full)));
+        invalidate(id, errc::receive_queue_full);
+        return;
+      }
+
+      complete(std::move(request_state->completion),
+               pqrs::not_null_shared_ptr_t<const std::vector<uint8_t>>(std::move(data->data)),
+               std::move(reservation));
     }
   }
 
@@ -1040,9 +1065,11 @@ private:
   }
 
   void complete(completion callback,
-                std::expected<pqrs::not_null_shared_ptr_t<const std::vector<uint8_t>>, std::error_code> result) {
+                std::expected<pqrs::not_null_shared_ptr_t<const std::vector<uint8_t>>, std::error_code> result,
+                std::shared_ptr<const void> reservation = {}) {
     if (callback) {
-      enqueue_notification([callback, result] {
+      enqueue_notification([callback = std::move(callback), result = std::move(result), reservation = std::move(reservation)] {
+        static_cast<void>(reservation);
         callback(result);
       });
     }
@@ -1178,6 +1205,7 @@ private:
   peers peers_;
   send_submission_queue send_submissions_{options_.common_parameters.max_pending_send_count,
                                           options_.common_parameters.max_pending_send_bytes};
+  const pqrs::not_null_shared_ptr_t<std::atomic_size_t> pending_receive_count_{std::make_shared<std::atomic_size_t>(0)};
   uint64_t next_request_id_{0};
   std::chrono::steady_clock::time_point reconnect_at_{};
 };

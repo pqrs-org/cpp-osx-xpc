@@ -44,6 +44,21 @@ struct common_options {
     size_t max_pending_send_count{4096};
     size_t max_pending_send_bytes{64 * 1024 * 1024};
 
+    // Per peer, bound messages, requests, and successful replies awaiting or
+    // undergoing dispatcher delivery. Saturation invalidates the peer with
+    // errc::receive_queue_full. Zero disables application payload delivery.
+    size_t max_pending_receive_count{1024};
+
+    // Per client or listener, bound the same deliveries across all peers,
+    // including deliveries queued before a disconnect. Saturation closes only
+    // the peer whose delivery exceeds the limit with errc::receive_queue_full.
+    size_t max_total_pending_receive_count{4096};
+
+    // Per peer, bound outgoing application requests awaiting a reply.
+    // Overflow invalidates the peer with errc::too_many_requests.
+    // Zero disables outgoing application requests and leaves the handshake enabled.
+    size_t max_pending_request_count{128};
+
     [[nodiscard]] bool validate() const noexcept {
       return request_timeout.count() > 0 &&
              request_timeout <= std::chrono::hours{1} &&
