@@ -188,20 +188,13 @@ public:
     return result;
   }
 
-  // Constructing arguments or copying them for submission can still throw on
-  // the calling thread. Exceptions during queued work are reported asynchronously.
-  // Send operations retain the payload until queued work completes.
-  // Callers must not mutate it through another shared reference.
-  // Returns true when the local queue accepts the submission. Delivery to
-  // the peer is asynchronous.
-  [[nodiscard]] bool async_send(peer_id id,
-                                pqrs::not_null_shared_ptr_t<const std::vector<uint8_t>> data) {
-    auto admission = send_submissions_.reserve(data->size());
+  // Callers must not mutate the shared payload. An accepted payload is retained
+  // until the queued work completes. If its session closes, it is discarded.
+  [[nodiscard]] submission_result async_send(peer_id id,
+                                             pqrs::not_null_shared_ptr_t<const std::vector<uint8_t>> data) {
+    auto admission = reserve_submission(id, data->size());
     if (!admission.reserved) {
-      if (admission.congested) {
-        async_invalidate_congested_peer(id);
-      }
-      return false;
+      return admission.result;
     }
 
     dispatch_async(
@@ -209,25 +202,15 @@ public:
         ^{
           static_cast<void>(admission.reserved);
           run_guarded([&] {
-            if (auto peer = peers_.find(id);
-                peer &&
-                peer->ready_for_communication()) {
-              if (options_.common_parameters.max_message_size &&
-                  data->size() > *options_.common_parameters.max_message_size) {
-                invalidate(id,
-                           errc::message_too_large);
-                return;
-              }
-
+            if (auto peer = find_ready_peer(id, admission.session)) {
               auto message = make_message(data);
               if (!peer->get_connection().send_message(message)) {
-                invalidate(id,
-                           errc::connection_invalid);
+                invalidate(id, errc::connection_invalid);
               }
             }
           });
         });
-    return true;
+    return submission_result::accepted;
   }
 
   struct async_request_parameters final {
@@ -236,18 +219,14 @@ public:
     pqrs::osx::xpc::completion completion;
   };
 
-  // Reports submission rejection as errc::send_queue_full through the
-  // completion on the dispatcher. A separate per-peer limit of 128 requests
-  // awaiting replies reports errc::too_many_requests through that completion.
-  void async_request(async_request_parameters parameters) {
-    auto admission = send_submissions_.reserve(parameters.data->size());
+  // Only accepted requests invoke the completion. The deadline starts at
+  // submission. Expiration before sending or while awaiting a reply closes
+  // the peer, as does reaching the per-peer limit of 128 pending requests.
+  [[nodiscard]] submission_result async_request(async_request_parameters parameters) {
+    const auto deadline = std::chrono::steady_clock::now() + options_.common_parameters.request_timeout;
+    auto admission = reserve_submission(parameters.id, parameters.data->size());
     if (!admission.reserved) {
-      if (admission.congested) {
-        async_invalidate_congested_peer(parameters.id);
-      }
-      complete(std::move(parameters.completion),
-               std::unexpected(make_error_code(errc::send_queue_full)));
-      return;
+      return admission.result;
     }
 
     dispatch_async(
@@ -255,50 +234,48 @@ public:
         ^{
           static_cast<void>(admission.reserved);
           run_guarded([&] {
-            auto peer = peers_.find(parameters.id);
-            if (!peer ||
-                !peer->ready_for_communication()) {
+            auto peer = find_ready_peer(parameters.id, admission.session);
+            if (!peer) {
               complete(parameters.completion,
                        std::unexpected(make_error_code(errc::not_ready)));
 
-            } else if (options_.common_parameters.max_message_size &&
-                       parameters.data->size() > *options_.common_parameters.max_message_size) {
+            } else if (std::chrono::steady_clock::now() >= deadline) {
               complete(parameters.completion,
-                       std::unexpected(make_error_code(errc::message_too_large)));
+                       std::unexpected(make_error_code(errc::request_timeout)));
+              invalidate(parameters.id, errc::request_timeout);
 
             } else if (peer->get_pending_request_count() >= 128) {
               complete(parameters.completion,
                        std::unexpected(make_error_code(errc::too_many_requests)));
+              invalidate(parameters.id, errc::too_many_requests);
 
             } else {
               send_request({
                   .id = parameters.id,
                   .message = make_message(parameters.data),
                   .completion = parameters.completion,
+                  .deadline = deadline,
                   .handshake = false,
               });
             }
           });
         });
+    return submission_result::accepted;
   }
 
-  // Returns true when the local queue accepts a reply for this session.
-  // A reply rejected by the queue does not consume the token, so the caller
-  // can try a smaller reply if the session remains active.
-  bool async_reply(reply_token token,
-                   pqrs::not_null_shared_ptr_t<const std::vector<uint8_t>> data) {
+  // A reply token belongs to its original session. A rejected reply leaves
+  // the token unconsumed, so a smaller reply may fit while the session is alive.
+  [[nodiscard]] submission_result async_reply(reply_token token,
+                                              pqrs::not_null_shared_ptr_t<const std::vector<uint8_t>> data) {
     auto& state = *token.state_;
     std::lock_guard lock(state.submission_mutex);
-    if (state.submitted || !send_submissions_.matches_ready_session(state.peer, state.session)) {
-      return false;
+    if (state.submitted) {
+      return submission_result::permanent_failure;
     }
 
-    auto admission = send_submissions_.reserve(data->size());
+    auto admission = reserve_submission(state.peer, data->size(), &state.session);
     if (!admission.reserved) {
-      if (admission.congested) {
-        async_invalidate_congested_peer(state.peer, &state.session);
-      }
-      return false;
+      return submission_result::permanent_failure;
     }
 
     state.submitted = true;
@@ -318,13 +295,6 @@ public:
             }
 
             if (auto reply = std::move(state.reply_dictionary)) {
-              if (options_.common_parameters.max_message_size &&
-                  data->size() > *options_.common_parameters.max_message_size) {
-                invalidate(state.peer,
-                           errc::message_too_large);
-                return;
-              }
-
               reply.set_uint64(type_key,
                                static_cast<uint64_t>(message_type::data));
               reply.set_data(data_key,
@@ -336,7 +306,7 @@ public:
             }
           });
         });
-    return true;
+    return submission_result::accepted;
   }
 
   void async_cancel_peer(peer_id id) {
@@ -351,13 +321,30 @@ public:
   }
 
 private:
-  void async_invalidate_congested_peer(peer_id id,
-                                       const std::weak_ptr<peer::session_identity>* reply_session = nullptr) {
-    auto session = send_submissions_.schedule_invalidation(id, reply_session);
-    if (session.expired()) {
-      return;
+  send_submission_queue::admission reserve_submission(
+      peer_id id, size_t size, const std::weak_ptr<peer::session_identity>* reply_session = nullptr) {
+    if (stopped_ || failed_->load()) {
+      return {};
+    }
+    if (auto limit = options_.common_parameters.max_message_size; limit && size > *limit) {
+      return {};
     }
 
+    auto admission = send_submissions_.reserve(id, size, reply_session);
+    if (admission.result == submission_result::retryable && !admission.session.expired()) {
+      async_invalidate_congested_peer(id, admission.session);
+    }
+    return admission;
+  }
+
+  [[nodiscard]] peer* find_ready_peer(peer_id id,
+                                      const std::weak_ptr<peer::session_identity>& session) noexcept {
+    auto peer = peers_.find(id);
+    return peer && peer->ready_for_communication() && peer->matches_session(session) ? peer : nullptr;
+  }
+
+  void async_invalidate_congested_peer(peer_id id,
+                                       std::weak_ptr<peer::session_identity> session) {
     dispatch_async(
         queue_,
         ^{
@@ -805,6 +792,7 @@ private:
         .id = id,
         .message = message,
         .completion = {},
+        .deadline = std::chrono::steady_clock::now() + options_.common_parameters.request_timeout,
         .handshake = true,
     });
   }
@@ -922,6 +910,7 @@ private:
     // Borrowed only for the duration of send_request; never captured by queued work.
     const dictionary& message;
     pqrs::osx::xpc::completion completion;
+    std::chrono::steady_clock::time_point deadline;
     bool handshake;
   };
 
@@ -943,7 +932,7 @@ private:
         request,
         pqrs::osx::xpc::peer::pending_request{
             .completion = parameters.completion,
-            .deadline = std::chrono::steady_clock::now() + options_.common_parameters.request_timeout,
+            .deadline = parameters.deadline,
             .handshake = parameters.handshake,
         });
 
@@ -983,6 +972,13 @@ private:
 
     auto request_state = found_peer->take_pending_request(request_id);
     if (!request_state) {
+      return;
+    }
+
+    if (std::chrono::steady_clock::now() >= request_state->deadline) {
+      complete(request_state->completion,
+               std::unexpected(make_error_code(errc::request_timeout)));
+      invalidate(id, errc::request_timeout);
       return;
     }
 
@@ -1175,7 +1171,7 @@ private:
   dispatch_queue_t queue_{nullptr};
   pqrs::not_null_shared_ptr_t<bool> alive_{std::make_shared<bool>(true)}; // only accessed on queue_
   pqrs::not_null_shared_ptr_t<std::atomic<bool>> failed_{std::make_shared<std::atomic<bool>>(false)};
-  bool stopped_{false}; // only accessed on queue_; set after a terminal failure
+  std::atomic<bool> stopped_{false}; // set on queue_ after a terminal failure
   bool started_{false};
   const pqrs::not_null_shared_ptr_t<notification_signal> notifications_ = std::make_shared<notification_signal>();
   [[no_unique_address]] transport_role_storage<Options> role_storage_;

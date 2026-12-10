@@ -24,10 +24,10 @@ struct common_options {
     // nullopt disables this library's limit; system resource limits still apply.
     std::optional<size_t> max_message_size{32 * 1024};
 
-    // Reply deadline for each request, including the initial handshake.
+    // Request deadline measured from submission, including the initial handshake.
     // Expiration invalidates the peer and fails its pending requests.
     // Must be positive and no greater than one hour.
-    // Expiration is checked on the periodic transport tick.
+    // Expiration is checked before sending, on reply, and on the periodic transport tick.
     std::chrono::milliseconds request_timeout{15000};
 
     // Interval for checking request deadlines and scheduling connection retries.

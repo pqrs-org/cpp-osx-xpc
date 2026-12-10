@@ -57,8 +57,10 @@ int main() {
         },
         .request_received = [&](const auto& context, auto data) {
           auto reply = context.reply;
-          listener.async_reply(reply,
-                               data);
+          if (listener.async_reply(reply, data) != submission_result::accepted) {
+            std::cerr << "Reply submission rejected\n";
+            finish(1);
+          }
         },
     });
     listener.async_start();
@@ -91,7 +93,7 @@ int main() {
           const std::string message = "Hello from cpp-osx-xpc!";
           auto data = std::make_shared<const std::vector<uint8_t>>(message.begin(),
                                                                    message.end());
-          client.async_request({
+          auto submission = client.async_request({
               .id = id,
               .data = data,
               .completion = [&, message](auto reply) {
@@ -107,6 +109,13 @@ int main() {
                 }
               },
           });
+          if (submission == submission_result::retryable) {
+            // peer_ready submits a new request if the connection recovers.
+            std::cerr << "Request can be retried on a ready peer\n";
+          } else if (submission == submission_result::permanent_failure) {
+            std::cerr << "Request submission permanently rejected\n";
+            finish(1);
+          }
         },
     });
     client.async_start();

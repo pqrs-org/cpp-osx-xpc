@@ -43,7 +43,7 @@ concept has_client_api = requires(T& value) {
 static_assert(std::is_same_v<decltype(std::declval<client&>().async_send(
                                  std::declval<peer_id>(),
                                  std::declval<pqrs::not_null_shared_ptr_t<const std::vector<uint8_t>>>())),
-                             bool>);
+                             submission_result>);
 
 // Keep role-specific APIs and options unavailable on the other transport role.
 static_assert(has_listener_api<listener> &&
@@ -519,10 +519,10 @@ int main() {
           auto request = context.reply;
           expect(context.peer.identity.has_value());
           request_peer_euid = context.peer.identity->get_euid();
-          listener.async_reply(request,
-                               data);
+          expect(listener.async_reply(request,
+                                      data) == submission_result::accepted);
           expect(listener.async_send(id,
-                                     std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{4, 3, 2, 1})));
+                                     std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{4, 3, 2, 1})) == submission_result::accepted);
         },
     });
 
@@ -568,16 +568,16 @@ int main() {
 
     // Round trip a request and receive a separate notification.
     std::atomic<bool> roundtrip{false}, completed{false};
-    client.async_request({
-        .id = client_peer,
-        .data = std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{1, 2, 3, 4}),
-        .completion = [&](auto result) {
-          roundtrip = result &&
-                      **result == std::vector<uint8_t>{1, 2, 3, 4} &&
-                      client.dispatcher_thread();
-          completed = true;
-        },
-    });
+    expect(client.async_request({
+               .id = client_peer,
+               .data = std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{1, 2, 3, 4}),
+               .completion = [&](auto result) {
+                 roundtrip = result &&
+                             **result == std::vector<uint8_t>{1, 2, 3, 4} &&
+                             client.dispatcher_thread();
+                 completed = true;
+               },
+           }) == submission_result::accepted);
 
     // Verify dispatcher-thread completion and delivery of the separate notification.
     expect(wait_for("the request completion and notification", [&] {
@@ -610,8 +610,8 @@ int main() {
         },
         .request_received = [&](const auto& context, auto data) {
           auto token = context.reply;
-          listener.async_reply(token,
-                               data);
+          expect(listener.async_reply(token,
+                                      data) == submission_result::accepted);
         },
     });
 
@@ -663,14 +663,14 @@ int main() {
       return rejected_connection_retries != 0;
     })) << fatal;
 
-    admitted_client->async_request({
-        .id = admitted_client_peer,
-        .data = std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{1}),
-        .completion = [&](auto result) {
-          replied = result &&
-                    **result == std::vector<uint8_t>{1};
-        },
-    });
+    expect(admitted_client->async_request({
+               .id = admitted_client_peer,
+               .data = std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{1}),
+               .completion = [&](auto result) {
+                 replied = result &&
+                           **result == std::vector<uint8_t>{1};
+               },
+           }) == submission_result::accepted);
 
     expect(wait_for("the admitted client to remain usable", [&] {
       return replied.load();
@@ -691,7 +691,7 @@ int main() {
     for (size_t limit : {size_t{0}, size_t{4}}) {
       std::atomic<peer_id> client_peer{0};
       std::atomic<int> completions{0}, requests{0};
-      std::atomic<bool> boundary_reply{false}, rejected{false};
+      std::atomic<bool> boundary_reply{false};
 
       pqrs::osx::xpc::listener listener(dispatcher,
                                         listener_options({
@@ -702,8 +702,8 @@ int main() {
                                   auto data) {
             auto token = context.reply;
             ++requests;
-            listener.async_reply(token,
-                                 data);
+            expect(listener.async_reply(token,
+                                        data) == submission_result::accepted);
           },
       });
 
@@ -731,32 +731,31 @@ int main() {
 
       // A request at the limit must round trip; one byte beyond it must be rejected locally.
       auto payload = std::make_shared<const std::vector<uint8_t>>(limit, 42);
-      client.async_request({
-          .id = client_peer,
-          .data = payload,
-          .completion = [&](auto result) {
-            boundary_reply = result &&
-                             **result == *payload;
-            ++completions;
-          },
-      });
-      client.async_request({
-          .id = client_peer,
-          .data = std::make_shared<const std::vector<uint8_t>>(limit + 1, 42),
-          .completion = [&](auto result) {
-            rejected = !result &&
-                       result.error() == make_error_code(errc::message_too_large);
-            ++completions;
-          },
-      });
+      expect(client.async_request({
+                 .id = client_peer,
+                 .data = payload,
+                 .completion = [&](auto result) {
+                   boundary_reply = result &&
+                                    **result == *payload;
+                   ++completions;
+                 },
+             }) == submission_result::accepted);
+      auto oversized = std::make_shared<const std::vector<uint8_t>>(limit + 1, 42);
+      expect(client.async_send(client_peer, oversized) == submission_result::permanent_failure);
+      expect(client.async_request({
+                 .id = client_peer,
+                 .data = oversized,
+                 .completion = [&](auto) {
+                   ++completions;
+                 },
+             }) == submission_result::permanent_failure);
 
-      // Both completions must run, but only the boundary-size request may reach the listener.
-      expect(wait_for("both payload-limit request completions", [&] {
-        return completions == 2;
+      // Only the boundary-size request reaches the listener and completes.
+      expect(wait_for("the boundary-size reply", [&] {
+        return completions == 1;
       })) << fatal;
 
       expect(boundary_reply.load());
-      expect(rejected.load());
       expect(requests == 1);
     }
   };
@@ -774,8 +773,8 @@ int main() {
         .request_received = [&](const auto& context,
                                 auto data) {
           auto token = context.reply;
-          listener.async_reply(token,
-                               data);
+          expect(listener.async_reply(token,
+                                      data) == submission_result::accepted);
         },
     });
 
@@ -803,15 +802,15 @@ int main() {
 
     // Round trip 64 KiB, exceeding the default 32 KiB limit, without changing the data.
     auto payload = std::make_shared<const std::vector<uint8_t>>(64 * 1024, 42);
-    client.async_request({
-        .id = client_peer,
-        .data = payload,
-        .completion = [&, payload](auto result) {
-          matches = result &&
-                    **result == *payload;
-          completed = true;
-        },
-    });
+    expect(client.async_request({
+               .id = client_peer,
+               .data = payload,
+               .completion = [&, payload](auto result) {
+                 matches = result &&
+                           **result == *payload;
+                 completed = true;
+               },
+           }) == submission_result::accepted);
 
     expect(wait_for("the large-payload reply", [&] {
       return completed.load();
@@ -839,8 +838,8 @@ int main() {
           if (!unanswered) {
             unanswered = reply;
           } else {
-            listener.async_reply(reply,
-                                 std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{42}));
+            expect(listener.async_reply(reply,
+                                        std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{42})) == submission_result::accepted);
           }
         },
     });
@@ -876,15 +875,15 @@ int main() {
     // Let the first request time out and verify invalidation and reconnection with a new peer ID.
     auto original_peer = client_peer.load();
 
-    client.async_request({
-        .id = original_peer,
-        .data = std::make_shared<const std::vector<uint8_t>>(),
-        .completion = [&](auto result) {
-          timed_out = !result &&
-                      result.error() == make_error_code(errc::request_timeout);
-          ++completed;
-        },
-    });
+    expect(client.async_request({
+               .id = original_peer,
+               .data = std::make_shared<const std::vector<uint8_t>>(),
+               .completion = [&](auto result) {
+                 timed_out = !result &&
+                             result.error() == make_error_code(errc::request_timeout);
+                 ++completed;
+               },
+           }) == submission_result::accepted);
 
     expect(wait_for("the timeout completion and reconnection", [&] {
       return connections >= 2 && completed == 1;
@@ -896,19 +895,19 @@ int main() {
 
     // Attempt a stale reply from the old session, then verify a new request gets only its own reply.
     listener.enqueue_to_dispatcher([&] {
-      listener.async_reply(*unanswered,
-                           std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{99}));
+      expect(listener.async_reply(*unanswered,
+                                  std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{99})) == submission_result::permanent_failure);
     });
 
-    client.async_request({
-        .id = client_peer,
-        .data = std::make_shared<const std::vector<uint8_t>>(),
-        .completion = [&](auto result) {
-          retried = result &&
-                    **result == std::vector<uint8_t>{42};
-          ++completed;
-        },
-    });
+    expect(client.async_request({
+               .id = client_peer,
+               .data = std::make_shared<const std::vector<uint8_t>>(),
+               .completion = [&](auto result) {
+                 retried = result &&
+                           **result == std::vector<uint8_t>{42};
+                 ++completed;
+               },
+           }) == submission_result::accepted);
 
     expect(wait_for("the reply after reconnection", [&] {
       return completed == 2;
@@ -998,29 +997,20 @@ int main() {
 
       auto request = [&](std::vector<uint8_t> payload, completion callback) {
         auto data = std::make_shared<const std::vector<uint8_t>>(std::move(payload));
-        if (listener_congested) {
-          listener.async_request({server_id, data, std::move(callback)});
-        } else {
-          target.async_request({client_id, data, std::move(callback)});
-        }
+        return listener_congested ? listener.async_request({server_id, data, std::move(callback)})
+                                  : target.async_request({client_id, data, std::move(callback)});
       };
-      auto check_error = [&](std::vector<uint8_t> payload) {
-        auto promise = std::make_shared<std::promise<std::error_code>>();
-        auto result = promise->get_future();
-        request(std::move(payload), [promise](auto response) {
-          promise->set_value(response ? std::error_code{} : response.error());
-        });
-        return result;
+      std::atomic_size_t rejected_completions = 0;
+      auto rejected = [&](auto) {
+        ++rejected_completions;
       };
 
       auto send = [&](std::vector<uint8_t> payload) {
         auto data = std::make_shared<const std::vector<uint8_t>>(std::move(payload));
         return listener_congested ? listener.async_send(server_id, data) : target.async_send(client_id, data);
       };
-      expect(!send({1, 2, 3}));
-      auto too_large = check_error({1, 2, 3});
-      expect(too_large.wait_for(3s) == std::future_status::ready) << fatal;
-      expect(too_large.get() == make_error_code(errc::send_queue_full));
+      expect(send({1, 2, 3}) == submission_result::permanent_failure);
+      expect(request({1, 2, 3}, rejected) == submission_result::permanent_failure);
       expect(overflow_errors == 0);
 
       auto queue_blocked = std::make_shared<std::promise<void>>();
@@ -1037,25 +1027,119 @@ int main() {
       }
       queue_blocked->get_future().wait();
 
-      auto admitted = check_error({1, 2});
-      expect(!send({3}));
-      auto rejected = check_error({3});
+      auto promise = std::make_shared<std::promise<std::error_code>>();
+      auto admitted = promise->get_future();
+      expect(request({1, 2}, [promise](auto response) {
+               promise->set_value(response ? std::error_code{} : response.error());
+             }) == submission_result::accepted);
+      expect(send({3}) == submission_result::retryable);
+      expect(request({3}, rejected) == submission_result::retryable);
       release_queue.set_value();
 
-      expect(rejected.wait_for(3s) == std::future_status::ready) << fatal;
-      expect(rejected.get() == make_error_code(errc::send_queue_full));
       expect(admitted.wait_for(3s) == std::future_status::ready) << fatal;
       expect(admitted.get() == make_error_code(errc::send_queue_full));
       expect(wait_for("the reconnected XPC peer", [&] {
         return ready_count == 2 && overflow_errors == 1;
       })) << fatal;
 
-      expect(target.async_send(client_peer, std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{42})));
-      expect(other.async_send(other_peer, std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{43})));
+      expect(target.async_send(client_peer, std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{42})) == submission_result::accepted);
+      expect(other.async_send(other_peer, std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{43})) == submission_result::accepted);
       expect(wait_for("messages on both XPC connections", [&] {
         return recovered_messages == 1 && unrelated_messages == 1;
       }));
       expect(other_ready_count == 1);
+      expect(rejected_completions == 0);
+    }
+  };
+
+  "request capacity and submission deadlines invalidate the XPC peer"_test = [&] {
+    for (bool expires_in_queue : {false, true}) {
+      const auto expected_error = make_error_code(expires_in_queue ? errc::request_timeout
+                                                                   : errc::too_many_requests);
+      const auto timeout = expires_in_queue ? 250ms : 15s;
+      const size_t request_count = expires_in_queue ? 1 : 129;
+      const auto held_payload = std::make_shared<const std::vector<uint8_t>>(1, 1);
+      const auto echo_payload = std::make_shared<const std::vector<uint8_t>>(1, 42);
+      std::vector<reply_token> held_replies;
+      std::atomic<peer_id> id = 0;
+      std::atomic_size_t connections = 0, invalidations = 0, failed = 0, unexpected = 0;
+      std::atomic_size_t expired_deliveries = 0;
+      std::atomic_bool echo_received = false;
+
+      listener listener(dispatcher);
+      auto listener_subscription = listener.connect({
+          .request_received = [&](const auto& context, auto data) {
+            if (*data == *held_payload) {
+              if (expires_in_queue) {
+                ++expired_deliveries;
+              }
+              held_replies.push_back(context.reply);
+            } else {
+              expect(listener.async_reply(context.reply, data) == submission_result::accepted);
+            }
+          },
+      });
+      impl::transport<client_options> client(
+          dispatcher, client_options({
+                          .common_parameters = {.request_timeout = timeout, .tick_interval = 20ms},
+                          .client_parameters = {.reconnect_interval = 20ms, .endpoint = start_listener(listener)},
+                      }));
+      auto client_subscription = client.connect({
+          .peer_ready = [&](const auto& context) {
+            id = context.id;
+            ++connections;
+          },
+          .peer_invalidated = [&](const auto&, const auto& error) {
+            expect(error == expected_error);
+            ++invalidations;
+          },
+      });
+      client.async_start();
+      expect(wait_for("a ready XPC peer before testing request failures", [&] {
+        return connections == 1;
+      })) << fatal;
+
+      const auto original_id = id.load();
+      if (expires_in_queue) {
+        auto blocked = std::make_shared<std::promise<void>>();
+        std::promise<void> release;
+        auto released = std::make_shared<std::future<void>>(release.get_future());
+        impl::transport_test_access::enqueue(client, ^{
+          blocked->set_value();
+          released->wait();
+        });
+        blocked->get_future().wait();
+        expect(client.async_request({original_id, held_payload, [&](auto result) {
+                                       if (!result && result.error() == expected_error) {
+                                         ++failed;
+                                       }
+                                     }}) == submission_result::accepted);
+        std::this_thread::sleep_for(timeout + 25ms);
+        release.set_value();
+      } else {
+        for (size_t i = 0; i < request_count; ++i) {
+          expect(client.async_request({original_id, held_payload, [&](auto result) {
+                                         if (!result && result.error() == expected_error) {
+                                           ++failed;
+                                         } else {
+                                           ++unexpected;
+                                         }
+                                       }}) == submission_result::accepted);
+        }
+      }
+
+      expect(wait_for("failed requests and automatic XPC reconnection", [&] {
+        return failed == request_count && connections == 2 && invalidations == 1;
+      })) << fatal;
+      expect(unexpected.load() == 0_u);
+      expect(expired_deliveries.load() == 0_u);
+      expect(id != original_id);
+      expect(client.async_request({id, echo_payload, [&](auto result) {
+                                     echo_received = result && **result == *echo_payload;
+                                   }}) == submission_result::accepted);
+      expect(wait_for("an echo on the replacement XPC connection", [&] {
+        return echo_received.load();
+      }));
     }
   };
 
@@ -1083,9 +1167,9 @@ int main() {
           ++invalidations;
         },
         .request_received = [&](const auto& context, const auto&) {
-          expect(!listener.async_reply(context.reply, payload({1, 2, 3})));
-          expect(listener.async_reply(context.reply, payload({42})));
-          expect(!listener.async_reply(context.reply, payload({99})));
+          expect(listener.async_reply(context.reply, payload({1, 2, 3})) == submission_result::permanent_failure);
+          expect(listener.async_reply(context.reply, payload({42})) == submission_result::accepted);
+          expect(listener.async_reply(context.reply, payload({99})) == submission_result::permanent_failure);
           saved_token.set_value(context.reply);
         },
     });
@@ -1110,13 +1194,13 @@ int main() {
 
     auto completion = std::make_shared<std::promise<bool>>();
     auto completed = completion->get_future();
-    client.async_request({
-        .id = client_peer,
-        .data = payload({1}),
-        .completion = [completion](auto result) {
-          completion->set_value(result && **result == std::vector<uint8_t>{42});
-        },
-    });
+    expect(client.async_request({
+               .id = client_peer,
+               .data = payload({1}),
+               .completion = [completion](auto result) {
+                 completion->set_value(result && **result == std::vector<uint8_t>{42});
+               },
+           }) == submission_result::accepted);
     expect(completed.wait_for(3s) == std::future_status::ready) << fatal;
     expect(completed.get());
     auto token = saved_token.get_future().get();
@@ -1129,17 +1213,17 @@ int main() {
       released->wait();
     });
     blocked->get_future().wait();
-    const bool admitted = listener.async_send(listener_peer, payload({43}));
-    const bool duplicate_admitted = listener.async_reply(token, payload({99}));
+    const auto admitted = listener.async_send(listener_peer, payload({43}));
+    const auto duplicate_admitted = listener.async_reply(token, payload({99}));
     release_queue.set_value();
 
-    expect(admitted);
-    expect(!duplicate_admitted);
+    expect(admitted == submission_result::accepted);
+    expect(duplicate_admitted == submission_result::permanent_failure);
     auto drained = std::make_shared<std::promise<void>>();
     auto drained_future = drained->get_future();
     impl::transport_test_access::enqueue(listener, ^{ drained->set_value(); });
     expect(drained_future.wait_for(3s) == std::future_status::ready) << fatal;
-    expect(listener.async_send(listener_peer, payload({44})));
+    expect(listener.async_send(listener_peer, payload({44})) == submission_result::accepted);
     expect(wait_for("the peer to receive a message after the duplicate reply", [&] {
       return received_after_congestion.load();
     }));
@@ -1191,15 +1275,15 @@ int main() {
     })) << fatal;
 
     // Send five bytes to the four-byte listener and verify rejection before application dispatch.
-    client.async_request({
-        .id = client_peer,
-        .data = std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{1, 2, 3, 4, 5}),
-        .completion = [&](auto result) {
-          aborted = !result &&
-                    (result.error() == make_error_code(errc::connection_invalid) ||
-                     result.error() == make_error_code(errc::connection_interrupted));
-        },
-    });
+    expect(client.async_request({
+               .id = client_peer,
+               .data = std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{1, 2, 3, 4, 5}),
+               .completion = [&](auto result) {
+                 aborted = !result &&
+                           (result.error() == make_error_code(errc::connection_invalid) ||
+                            result.error() == make_error_code(errc::connection_interrupted));
+               },
+           }) == submission_result::accepted);
 
     expect(wait_for("peer invalidation and the oversized-request failure", [&] {
       return closed != 0 &&
@@ -1227,12 +1311,12 @@ int main() {
           auto reply = context.reply;
           replies.push_back(reply);
           if (replies.size() == 2) {
-            listener.async_reply(replies[1],
-                                 std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{2}));
-            listener.async_reply(replies[0],
-                                 std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{1}));
-            listener.async_reply(replies[0],
-                                 std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{99}));
+            expect(listener.async_reply(replies[1],
+                                        std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{2})) == submission_result::accepted);
+            expect(listener.async_reply(replies[0],
+                                        std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{1})) == submission_result::accepted);
+            expect(listener.async_reply(replies[0],
+                                        std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{99})) == submission_result::permanent_failure);
           }
         },
     });
@@ -1258,24 +1342,24 @@ int main() {
     })) << fatal;
 
     // Submit two requests and verify each completion receives its corresponding reply exactly once.
-    client.async_request({
-        .id = client_peer,
-        .data = std::make_shared<const std::vector<uint8_t>>(),
-        .completion = [&](auto result) {
-          first_matches = result &&
-                          **result == std::vector<uint8_t>{1};
-          ++completed;
-        },
-    });
-    client.async_request({
-        .id = client_peer,
-        .data = std::make_shared<const std::vector<uint8_t>>(),
-        .completion = [&](auto result) {
-          second_matches = result &&
-                           **result == std::vector<uint8_t>{2};
-          ++completed;
-        },
-    });
+    expect(client.async_request({
+               .id = client_peer,
+               .data = std::make_shared<const std::vector<uint8_t>>(),
+               .completion = [&](auto result) {
+                 first_matches = result &&
+                                 **result == std::vector<uint8_t>{1};
+                 ++completed;
+               },
+           }) == submission_result::accepted);
+    expect(client.async_request({
+               .id = client_peer,
+               .data = std::make_shared<const std::vector<uint8_t>>(),
+               .completion = [&](auto result) {
+                 second_matches = result &&
+                                  **result == std::vector<uint8_t>{2};
+                 ++completed;
+               },
+           }) == submission_result::accepted);
 
     expect(wait_for("both out-of-order replies", [&] {
       return completed == 2;
@@ -1321,22 +1405,11 @@ int main() {
         .request_received = [&](const auto& context,
                                 auto) {
           auto reply = context.reply;
-          client.async_reply(reply,
-                             std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{99}));
-
-          // An invalid-ID request completes after the wrong client's queued reply.
-          // Only then attempt the valid reply on the owning listener.
-          client.async_request({
-              .id = 0,
-              .data = std::make_shared<const std::vector<uint8_t>>(),
-              .completion = [&, reply](auto result) {
-                expect(!result &&
-                       result.error() == make_error_code(errc::not_ready));
-
-                listener.async_reply(reply,
-                                     std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{42}));
-              },
-          });
+          expect(client.async_reply(reply,
+                                    std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{99})) ==
+                 submission_result::permanent_failure);
+          expect(listener.async_reply(reply,
+                                      std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{42})) == submission_result::accepted);
         },
     });
 
@@ -1350,15 +1423,15 @@ int main() {
 
     expect(listener_peer.load() == client_peer.load()) << fatal;
 
-    client.async_request({
-        .id = client_peer,
-        .data = std::make_shared<const std::vector<uint8_t>>(),
-        .completion = [&](auto result) {
-          matches = result &&
-                    **result == std::vector<uint8_t>{42};
-          completed = true;
-        },
-    });
+    expect(client.async_request({
+               .id = client_peer,
+               .data = std::make_shared<const std::vector<uint8_t>>(),
+               .completion = [&](auto result) {
+                 matches = result &&
+                           **result == std::vector<uint8_t>{42};
+                 completed = true;
+               },
+           }) == submission_result::accepted);
 
     expect(wait_for("the reply from the owning listener", [&] {
       return completed.load();
@@ -1383,8 +1456,8 @@ int main() {
                                 auto) {
           auto reply = context.reply;
           if (++requests > 1) {
-            listener.async_reply(reply,
-                                 std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{7}));
+            expect(listener.async_reply(reply,
+                                        std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{7})) == submission_result::accepted);
           }
         },
     });
@@ -1413,15 +1486,15 @@ int main() {
     })) << fatal;
 
     // The discarded token must fail only its request with connection_interrupted.
-    client.async_request({
-        .id = client_peer,
-        .data = std::make_shared<const std::vector<uint8_t>>(),
-        .completion = [&](auto result) {
-          discarded = !result &&
-                      result.error() == make_error_code(errc::connection_interrupted);
-          ++completed;
-        },
-    });
+    expect(client.async_request({
+               .id = client_peer,
+               .data = std::make_shared<const std::vector<uint8_t>>(),
+               .completion = [&](auto result) {
+                 discarded = !result &&
+                             result.error() == make_error_code(errc::connection_interrupted);
+                 ++completed;
+               },
+           }) == submission_result::accepted);
 
     expect(wait_for("the discarded-reply failure", [&] {
       return completed == 1;
@@ -1430,15 +1503,15 @@ int main() {
     // After the request failure, verify the same peer remains usable without an interruption signal.
     expect(discarded.load());
 
-    client.async_request({
-        .id = client_peer,
-        .data = std::make_shared<const std::vector<uint8_t>>(),
-        .completion = [&](auto result) {
-          replied = result &&
-                    **result == std::vector<uint8_t>{7};
-          ++completed;
-        },
-    });
+    expect(client.async_request({
+               .id = client_peer,
+               .data = std::make_shared<const std::vector<uint8_t>>(),
+               .completion = [&](auto result) {
+                 replied = result &&
+                           **result == std::vector<uint8_t>{7};
+                 ++completed;
+               },
+           }) == submission_result::accepted);
 
     expect(wait_for("the next reply on the same connection", [&] {
       return completed == 2;
@@ -1619,7 +1692,6 @@ int main() {
 
   "invalid client signature requirement fails without retrying"_test = [&] {
     std::atomic<int> failures{0}, completions{0};
-    std::atomic<bool> not_ready{false};
 
     pqrs::osx::xpc::listener listener(dispatcher);
     pqrs::osx::xpc::client client(
@@ -1648,26 +1720,17 @@ int main() {
       return failures != 0;
     })) << fatal;
 
-    // A terminal startup failure stops retries, but must not discard a later request completion.
-    client.async_request({
-        .id = 1,
-        .data = std::make_shared<const std::vector<uint8_t>>(),
-        .completion = [&](auto result) {
-          not_ready = !result &&
-                      result.error() == make_error_code(errc::not_ready);
-          ++completions;
-        },
-    });
-
-    expect(wait_for("the stopped client request completion", [&] {
-      return completions != 0;
-    })) << fatal;
-
-    expect(not_ready.load());
-    expect(completions == 1);
+    expect(client.async_request({
+               .id = 1,
+               .data = std::make_shared<const std::vector<uint8_t>>(),
+               .completion = [&](auto) {
+                 ++completions;
+               },
+           }) == submission_result::permanent_failure);
 
     std::this_thread::sleep_for(100ms);
     expect(failures == 1);
+    expect(completions == 0);
   };
 
   "signal exceptions allow remaining subscribers to run before recovery"_test = [&] {
@@ -1755,8 +1818,8 @@ int main() {
         .request_received = [&](const auto& context,
                                 auto data) {
           auto token = context.reply;
-          listener.async_reply(token,
-                               data);
+          expect(listener.async_reply(token,
+                                      data) == submission_result::accepted);
         },
     });
 
@@ -1786,14 +1849,14 @@ int main() {
     })) << fatal;
 
     // Throw from the reply completion and verify a single error notification without escaping the dispatcher.
-    client.async_request({
-        .id = client_peer,
-        .data = std::make_shared<const std::vector<uint8_t>>(),
-        .completion = [&](auto) {
-          ++completions;
-          throw std::runtime_error("completion failed");
-        },
-    });
+    expect(client.async_request({
+               .id = client_peer,
+               .data = std::make_shared<const std::vector<uint8_t>>(),
+               .completion = [&](auto) {
+                 ++completions;
+                 throw std::runtime_error("completion failed");
+               },
+           }) == submission_result::accepted);
 
     expect(wait_for("the reply completion exception report", [&] {
       return failures != 0;
@@ -1804,37 +1867,24 @@ int main() {
     expect(failures == 1);
   };
 
-  "callback failure before start is reported"_test = [&] {
-    // Observe errors on a client that has not been started.
-    std::atomic<int> failures{0};
+  "submission before start can be retried without invoking a completion"_test = [&] {
+    client client(dispatcher);
+    auto payload = std::make_shared<const std::vector<uint8_t>>();
+    expect(client.async_send(1, payload) == submission_result::retryable);
+    expect(client.async_request({
+               .id = 1,
+               .data = payload,
+               .completion = [](auto) {
+                 expect(false);
+               },
+           }) == submission_result::retryable);
 
-    pqrs::osx::xpc::client client(dispatcher,
-                                  client_options({
-                                      .common_parameters = {},
-                                      .client_parameters = {},
-                                  }));
-    auto client_connection = client.connect({
-        .client_recovery_required = [&](const client_recovery_request& request) {
-          expect(request.error == make_error_code(errc::unexpected_exception));
-          expect(request.recommended_action == client_recovery_action::recreate_client);
-          ++failures;
-        },
+    auto drained = std::make_shared<std::promise<void>>();
+    auto future = drained->get_future();
+    client.enqueue_to_dispatcher([drained] {
+      drained->set_value();
     });
-
-    // Throw from a not-ready completion and verify that this path also reports the exception once.
-    client.async_request({
-        .id = 1,
-        .data = std::make_shared<const std::vector<uint8_t>>(),
-        .completion = [](auto) {
-          throw std::runtime_error("not-ready callback failed");
-        },
-    });
-
-    expect(wait_for("the not-ready completion exception report", [&] {
-      return failures != 0;
-    }));
-
-    expect(failures == 1);
+    expect(future.wait_for(3s) == std::future_status::ready);
   };
 
   "exceptions on the XPC queue stop work without replaying application requests"_test = [&] {
@@ -1903,11 +1953,11 @@ int main() {
     })) << fatal;
 
     // Trigger the copy failure on the XPC queue, then attempt further sends and a restart.
-    client.async_request({
-        .id = client_peer,
-        .data = std::make_shared<const std::vector<uint8_t>>(),
-        .completion = throwing_copy{},
-    });
+    expect(client.async_request({
+               .id = client_peer,
+               .data = std::make_shared<const std::vector<uint8_t>>(),
+               .completion = throwing_copy{},
+           }) == submission_result::accepted);
 
     expect(wait_for("the XPC queue exception report", [&] {
       return failures != 0;

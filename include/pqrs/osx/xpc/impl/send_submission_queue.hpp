@@ -5,6 +5,7 @@
 // (See https://www.boost.org/LICENSE_1_0.txt)
 
 #include "../peer.hpp"
+#include "../types.hpp"
 #include <cstddef>
 #include <memory>
 #include <mutex>
@@ -45,27 +46,42 @@ class send_submission_queue final {
 
 public:
   struct admission final {
+    submission_result result{submission_result::permanent_failure};
     std::shared_ptr<reservation> reserved;
-    bool congested{false};
+    std::weak_ptr<peer::session_identity> session;
   };
 
   send_submission_queue(size_t max_count, size_t max_bytes)
       : max_count_(max_count), max_bytes_(max_bytes) {}
 
-  [[nodiscard]] admission reserve(size_t size) {
+  [[nodiscard]] admission reserve(peer_id id, size_t size,
+                                  const std::weak_ptr<peer::session_identity>* reply_session) {
     if (max_count_ == 0 || size > max_bytes_) {
       return {};
     }
 
     std::lock_guard lock(usage_->mutex);
+    auto it = usage_->ready_sessions.find(id);
+    if (it == usage_->ready_sessions.end() || it->second.session.expired()) {
+      return {.result = submission_result::retryable};
+    }
+    const auto& session = it->second.session;
+    if (reply_session && reply_session->lock() != session.lock()) {
+      return {};
+    }
+    if (it->second.invalidation_scheduled) {
+      return {.result = submission_result::retryable};
+    }
     if (usage_->count >= max_count_ || size > max_bytes_ - usage_->bytes) {
-      return {.reserved = {}, .congested = true};
+      // Only the first rejection schedules invalidation for this session.
+      it->second.invalidation_scheduled = true;
+      return {.result = submission_result::retryable, .session = session};
     }
 
     auto reserved = std::make_shared<reservation>(usage_, size);
     ++usage_->count;
     usage_->bytes += size;
-    return {.reserved = std::move(reserved)};
+    return {.result = submission_result::accepted, .reserved = std::move(reserved), .session = session};
   }
 
   void mark_ready(peer_id id, std::weak_ptr<peer::session_identity> session) {
@@ -81,35 +97,6 @@ public:
   void clear() {
     std::lock_guard lock(usage_->mutex);
     usage_->ready_sessions.clear();
-  }
-
-  [[nodiscard]] bool matches_ready_session(peer_id id, const std::weak_ptr<peer::session_identity>& expected) const {
-    std::lock_guard lock(usage_->mutex);
-    const auto it = usage_->ready_sessions.find(id);
-    if (it == usage_->ready_sessions.end()) {
-      return false;
-    }
-
-    const auto session = expected.lock();
-    return session && it->second.session.lock() == session;
-  }
-
-  // Coalesce repeated failures and refuse to close another session for a stale reply.
-  [[nodiscard]] std::weak_ptr<peer::session_identity> schedule_invalidation(
-      peer_id id, const std::weak_ptr<peer::session_identity>* reply_session) {
-    std::lock_guard lock(usage_->mutex);
-    auto it = usage_->ready_sessions.find(id);
-    if (it == usage_->ready_sessions.end() || it->second.invalidation_scheduled) {
-      return {};
-    }
-
-    const auto session = it->second.session.lock();
-    if (!session || (reply_session && reply_session->lock() != session)) {
-      return {};
-    }
-
-    it->second.invalidation_scheduled = true;
-    return session;
   }
 
 private:
