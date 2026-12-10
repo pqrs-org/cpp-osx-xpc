@@ -23,6 +23,14 @@ public:
     dispatch_async(value.queue_, block);
   }
   template <typename Options>
+  static void deliver_invalid_reply(transport<Options>& value, peer_id id) {
+    dispatch_sync(value.queue_, ^{
+      // The SDK exposes this constant as const, but reply handlers take xpc_object_t.
+      auto event = const_cast<xpc_object_t>(static_cast<const void*>(XPC_ERROR_CONNECTION_INVALID));
+      value.handle_reply(id, value.next_request_id_, event);
+    });
+  }
+  template <typename Options>
   static bool has_peer(transport<Options>& value, peer_id id) {
     __block bool result = false;
     dispatch_sync(value.queue_, ^{
@@ -448,6 +456,7 @@ int main() {
     expect(!value.make_context(1).identity.has_value());
     expect(!value.ready_for_communication());
     expect(!value.matches_session(session));
+    expect(value.make_context(1).session != ready_context.session);
     auto interrupted_session = value.get_session();
     expect(!value.mark_connection_interrupted(now + 2s));
     expect(value.matches_session(interrupted_session));
@@ -856,11 +865,13 @@ int main() {
   };
 
   "timeout disconnects and reconnects with a new peer"_test = [&] {
-    // Keep the first reply token unanswered and reply normally to later requests.
+    // Keep both original reply tokens unanswered and reply normally after reconnection.
     std::atomic<peer_id> client_peer{0};
+    std::atomic<session_id> ready_session{0}, closed_session{0}, timeout_session{0}, pending_session{0};
+    std::atomic<bool> reply_enabled{false};
     std::atomic<int> connections{0}, closed{0}, completed{0};
     std::atomic<bool> timed_out{false}, retried{false};
-    std::optional<reply_token> unanswered;
+    std::vector<reply_token> unanswered;
 
     pqrs::osx::xpc::listener listener(dispatcher,
                                       listener_options({
@@ -871,8 +882,8 @@ int main() {
         .request_received = [&](const auto& context,
                                 auto) {
           auto reply = context.reply;
-          if (!unanswered) {
-            unanswered = reply;
+          if (!reply_enabled) {
+            unanswered.push_back(reply);
           } else {
             expect(listener.async_reply(reply,
                                         std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{42})) == submission_result::accepted);
@@ -895,9 +906,11 @@ int main() {
         .peer_ready = [&](const auto& context) {
           auto id = context.id;
           client_peer = id;
+          ready_session = context.session;
           ++connections;
         },
-        .peer_invalidated = [&](auto, const auto&) {
+        .peer_invalidated = [&](const auto& context, const auto&) {
+          closed_session = context.session;
           ++closed;
         },
     });
@@ -910,36 +923,53 @@ int main() {
 
     // Let the first request time out and verify invalidation and reconnection with a new peer ID.
     auto original_peer = client_peer.load();
+    auto original_session = ready_session.load();
 
-    expect(client.async_request({
+    expect(client.async_request_with_context({
                .id = original_peer,
                .data = std::make_shared<const std::vector<uint8_t>>(),
-               .completion = [&](auto result) {
+               .completion = [&](auto result, auto context) {
+                 timeout_session = context.ended_session.value_or(0);
                  timed_out = !result &&
                              result.error() == make_error_code(errc::request_timeout);
                  ++completed;
                },
            }) == submission_result::accepted);
 
+    expect(client.async_request_with_context({
+               .id = original_peer,
+               .data = std::make_shared<const std::vector<uint8_t>>(),
+               .completion = [&](auto result, auto context) {
+                 expect(!result);
+                 pending_session = context.ended_session.value_or(0);
+               },
+           }) == submission_result::accepted);
+
     expect(wait_for("the timeout completion and reconnection", [&] {
-      return connections >= 2 && completed == 1;
+      return connections >= 2 && completed == 1 && pending_session != 0;
     }));
 
     expect(timed_out.load());
     expect(closed >= 1);
     expect(client_peer != original_peer);
+    expect(original_session != 0_u);
+    expect(closed_session.load() == original_session);
+    expect(timeout_session.load() == original_session);
+    expect(pending_session.load() == original_session);
+    expect(ready_session.load() != original_session);
+    reply_enabled = true;
 
     // Attempt a stale reply from the old session, then verify a new request gets only its own reply.
     listener.enqueue_to_dispatcher([&] {
-      expect(listener.async_reply(*unanswered,
+      expect(listener.async_reply(unanswered.front(),
                                   std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{99})) == submission_result::permanent_failure);
     });
 
-    expect(client.async_request({
+    expect(client.async_request_with_context({
                .id = client_peer,
                .data = std::make_shared<const std::vector<uint8_t>>(),
-               .completion = [&](auto result) {
-                 retried = result &&
+               .completion = [&](auto result, auto context) {
+                 retried = !context.ended_session && result &&
                            **result == std::vector<uint8_t>{42};
                  ++completed;
                },
@@ -950,6 +980,115 @@ int main() {
     }));
 
     expect(retried.load());
+  };
+
+  "accepted request retains the ended session when cancelled before sending"_test = [&] {
+    listener service(dispatcher);
+    impl::transport<client_options> client(
+        dispatcher, client_options({
+                        .common_parameters = {},
+                        .client_parameters = {.endpoint = start_listener(service)},
+                    }));
+    std::atomic<peer_id> peer{0};
+    std::atomic<session_id> ready_session{0}, closed_session{0}, failed_session{0};
+    std::atomic_bool request_failed{false};
+    auto connection = client.connect({
+        .peer_ready = [&](const auto& context) {
+          ready_session = context.session;
+          peer = context.id;
+        },
+        .peer_invalidated = [&](const auto& context, const auto&) {
+          closed_session = context.session;
+        },
+    });
+    client.async_start();
+    expect(wait_for("a ready peer", [&] {
+      return peer != 0;
+    })) << fatal;
+    const auto original_peer = peer.load();
+    const auto original_session = ready_session.load();
+
+    auto blocked = std::make_shared<std::promise<void>>();
+    std::promise<void> release;
+    auto released = std::make_shared<std::future<void>>(release.get_future());
+    impl::transport_test_access::enqueue(client, ^{
+      blocked->set_value();
+      released->wait();
+    });
+    blocked->get_future().wait();
+    // The cancel is ahead of the request on the native queue, but the
+    // submission still sees the session as ready while the queue is blocked.
+    client.async_cancel_peer(original_peer);
+    auto submission = client.async_request_with_context({
+        .id = original_peer,
+        .data = std::make_shared<const std::vector<uint8_t>>(),
+        .completion = [&](auto result, auto context) {
+          failed_session = context.ended_session.value_or(0);
+          request_failed = !result && result.error() == make_error_code(errc::not_ready);
+        },
+    });
+    release.set_value();
+    expect(submission == submission_result::accepted);
+    expect(wait_for("the queued failure and its peer invalidation", [&] {
+      return request_failed && closed_session != 0;
+    }));
+    expect(failed_session.load() == original_session);
+    expect(closed_session.load() == original_session);
+  };
+
+  "an invalidation reply carries the ended session before the connection event"_test = [&] {
+    listener service(dispatcher);
+    std::promise<reply_token> request_received;
+    auto listener_subscription = service.connect({
+        .request_received = [&](const auto& context, const auto&) {
+          request_received.set_value(context.reply);
+        },
+    });
+    impl::transport<client_options> connection(
+        dispatcher, client_options({
+                        .common_parameters = {},
+                        .client_parameters = {.endpoint = start_listener(service)},
+                    }));
+    std::atomic<peer_id> peer{0};
+    std::atomic<session_id> ready_session{0}, closed_session{0};
+    auto subscription = connection.connect({
+        .peer_ready = [&](const auto& context) {
+          ready_session = context.session;
+          peer = context.id;
+        },
+        .peer_invalidated = [&](const auto& context, const auto& error) {
+          if (error == make_error_code(errc::connection_invalid)) {
+            closed_session = context.session;
+          }
+        },
+    });
+    connection.async_start();
+    expect(wait_for("a ready peer", [&] {
+      return peer != 0;
+    })) << fatal;
+    const auto original_peer = peer.load();
+    const auto original_session = ready_session.load();
+
+    std::promise<request_completion_context> completed;
+    expect(connection.async_request_with_context({
+               .id = original_peer,
+               .data = std::make_shared<const std::vector<uint8_t>>(),
+               .completion = [&](auto result, auto context) {
+                 expect(!result && result.error() == make_error_code(errc::connection_invalid));
+                 completed.set_value(context);
+               },
+           }) == submission_result::accepted);
+    auto request = request_received.get_future();
+    expect(request.wait_for(5s) == std::future_status::ready) << fatal;
+    auto reply = request.get();
+
+    impl::transport_test_access::deliver_invalid_reply(connection, original_peer);
+    auto result = completed.get_future();
+    expect(result.wait_for(5s) == std::future_status::ready) << fatal;
+    expect(result.get().ended_session.value_or(0) == original_session);
+    expect(wait_for("the peer invalidation", [&] {
+      return closed_session == original_session;
+    }));
   };
 
   "send submission congestion invalidates only the affected XPC peer"_test = [&] {

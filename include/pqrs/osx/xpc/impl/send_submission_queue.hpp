@@ -48,7 +48,7 @@ public:
   struct admission final {
     submission_result result{submission_result::permanent_failure};
     std::shared_ptr<reservation> reserved;
-    std::weak_ptr<peer::session_identity> session;
+    std::shared_ptr<peer::session_identity> session;
   };
 
   send_submission_queue(size_t max_count, size_t max_bytes)
@@ -62,11 +62,11 @@ public:
 
     std::lock_guard lock(usage_->mutex);
     auto it = usage_->ready_sessions.find(id);
-    if (it == usage_->ready_sessions.end() || it->second.session.expired()) {
+    auto session = it == usage_->ready_sessions.end() ? nullptr : it->second.session.lock();
+    if (!session) {
       return {.result = submission_result::retryable};
     }
-    const auto& session = it->second.session;
-    if (reply_session && reply_session->lock() != session.lock()) {
+    if (reply_session && reply_session->lock() != session) {
       return {};
     }
     if (it->second.invalidation_scheduled) {
@@ -75,13 +75,13 @@ public:
     if (usage_->count >= max_count_ || size > max_bytes_ - usage_->bytes) {
       // Only the first rejection schedules invalidation for this session.
       it->second.invalidation_scheduled = true;
-      return {.result = submission_result::retryable, .session = session};
+      return {.result = submission_result::retryable, .session = std::move(session)};
     }
 
     auto reserved = std::make_shared<reservation>(usage_, size);
     ++usage_->count;
     usage_->bytes += size;
-    return {.result = submission_result::accepted, .reserved = std::move(reserved), .session = session};
+    return {.result = submission_result::accepted, .reserved = std::move(reserved), .session = std::move(session)};
   }
 
   void mark_ready(peer_id id, std::weak_ptr<peer::session_identity> session) {

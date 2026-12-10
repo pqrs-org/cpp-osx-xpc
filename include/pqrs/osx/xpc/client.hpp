@@ -23,6 +23,8 @@ public:
   using impl::transport<client_options>::async_reply;
   using impl::transport<client_options>::async_request;
   using impl::transport<client_options>::async_request_parameters;
+  using impl::transport<client_options>::async_request_with_context;
+  using impl::transport<client_options>::async_request_with_context_parameters;
   using impl::transport<client_options>::async_send;
   using impl::transport<client_options>::async_start;
   using impl::transport<client_options>::connect;

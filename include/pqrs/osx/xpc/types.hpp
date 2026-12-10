@@ -4,10 +4,12 @@
 // Distributed under the Boost Software License, Version 1.0.
 // (See https://www.boost.org/LICENSE_1_0.txt)
 
+#include <atomic>
 #include <cstdint>
 #include <expected>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <pqrs/gsl.hpp>
 #include <system_error>
 #include <vector>
@@ -30,7 +32,24 @@ enum class submission_result {
 };
 
 using peer_id = uint64_t;
-using completion = std::function<void(std::expected<pqrs::not_null_shared_ptr_t<const std::vector<uint8_t>>,
-                                                    std::error_code>)>;
+using session_id = uint64_t;
+
+// Set only when this failure belongs to an ended peer session. It matches
+// the ID in peer_interrupted or peer_invalidated, regardless of delivery order.
+// Submission rejection is returned directly and has no completion context.
+struct request_completion_context final {
+  std::optional<session_id> ended_session;
+};
+
+namespace impl {
+inline session_id make_session_id() noexcept {
+  static std::atomic<session_id> next{0};
+  return ++next;
+}
+} // namespace impl
+
+using request_result = std::expected<pqrs::not_null_shared_ptr_t<const std::vector<uint8_t>>, std::error_code>;
+using completion_with_context = std::function<void(request_result, request_completion_context)>;
+using completion = std::function<void(request_result)>;
 
 } // namespace pqrs::osx::xpc

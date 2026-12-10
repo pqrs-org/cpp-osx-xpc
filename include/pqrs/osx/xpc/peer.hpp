@@ -43,10 +43,14 @@ class peer final {
   };
 
 public:
-  struct session_identity final {};
+  struct session_identity final {
+    const session_id id{impl::make_session_id()};
+    // Read and written only on the owning transport queue.
+    bool end_notification_scheduled{false};
+  };
 
   struct pending_request {
-    pqrs::osx::xpc::completion completion;
+    pqrs::osx::xpc::completion_with_context completion;
     std::chrono::steady_clock::time_point deadline;
     bool handshake;
   };
@@ -66,6 +70,7 @@ public:
     return peer_context{
         .id = id,
         .identity = identity_,
+        .session = session_->id,
     };
   }
 

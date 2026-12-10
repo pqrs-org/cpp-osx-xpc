@@ -24,6 +24,8 @@ public:
   using impl::transport<listener_options>::async_reply;
   using impl::transport<listener_options>::async_request;
   using impl::transport<listener_options>::async_request_parameters;
+  using impl::transport<listener_options>::async_request_with_context;
+  using impl::transport<listener_options>::async_request_with_context_parameters;
   using impl::transport<listener_options>::async_send;
   using impl::transport<listener_options>::async_start;
   using impl::transport<listener_options>::connect;
