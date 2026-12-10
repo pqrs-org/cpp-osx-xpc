@@ -56,7 +56,7 @@ public:
 
   [[nodiscard]] admission reserve(peer_id id, size_t size,
                                   const std::weak_ptr<peer::session_identity>* reply_session) {
-    if (max_count_ == 0 || size > max_bytes_) {
+    if (size > max_bytes_) {
       return {};
     }
 

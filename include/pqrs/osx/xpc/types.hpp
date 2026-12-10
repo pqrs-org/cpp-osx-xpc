@@ -23,8 +23,7 @@ enum class submission_result {
   retryable,
 
   // Examples include a payload above max_message_size, a payload too large
-  // for an empty submission queue, outgoing requests disabled by configuration,
-  // or a transport stopped by a terminal error.
+  // for an empty submission queue, or a transport stopped by a terminal error.
   // Replies also fail permanently if the token was already submitted or the
   // original session is unavailable or being closed due to congestion.
   permanent_failure,

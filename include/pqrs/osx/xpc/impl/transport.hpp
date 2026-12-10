@@ -223,11 +223,6 @@ public:
   // submission. Expiration before sending or while awaiting a reply closes
   // the peer, as does exceeding max_pending_request_count.
   [[nodiscard]] submission_result async_request(async_request_parameters parameters) {
-    const auto request_limit = options_.common_parameters.max_pending_request_count;
-    if (request_limit == 0) {
-      return submission_result::permanent_failure;
-    }
-
     const auto deadline = std::chrono::steady_clock::now() + options_.common_parameters.request_timeout;
     auto admission = reserve_submission(parameters.id, parameters.data->size());
     if (!admission.reserved) {
@@ -249,7 +244,7 @@ public:
                        std::unexpected(make_error_code(errc::request_timeout)));
               invalidate(parameters.id, errc::request_timeout);
 
-            } else if (peer->get_pending_application_request_count() >= request_limit) {
+            } else if (peer->get_pending_application_request_count() >= options_.common_parameters.max_pending_request_count) {
               complete(parameters.completion,
                        std::unexpected(make_error_code(errc::too_many_requests)));
               invalidate(parameters.id, errc::too_many_requests);
@@ -331,7 +326,7 @@ private:
     if (stopped_ || failed_->load()) {
       return {};
     }
-    if (auto limit = options_.common_parameters.max_message_size; limit && size > *limit) {
+    if (size > options_.common_parameters.max_message_size) {
       return {};
     }
 

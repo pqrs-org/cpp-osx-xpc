@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <atomic>
 #include <boost/ut.hpp>
 #include <cerrno>
@@ -111,9 +112,29 @@ int main() {
   auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
 
   "options validate common limits and client retry intervals"_test = [&] {
-    // Accept the defaults, an unlimited payload size, and an empty-only payload limit.
+    // Accept the defaults, a higher payload limit, and an empty-only payload limit.
     expect(listener_options{}.validate());
     expect(client_options{}.validate());
+
+    for (auto limit : {&common_options::parameters::max_pending_send_count,
+                       &common_options::parameters::max_pending_request_count,
+                       &common_options::parameters::max_pending_receive_count,
+                       &common_options::parameters::max_total_pending_receive_count}) {
+      common_options::parameters parameters;
+      parameters.*limit = 0;
+      expect(!client_options(parameters).validate());
+      expect(!listener_options(parameters).validate());
+      expect(throws<std::invalid_argument>([&] {
+        client connection(dispatcher, client_options(parameters));
+      }));
+      expect(throws<std::invalid_argument>([&] {
+        listener server(dispatcher, listener_options(parameters));
+      }));
+
+      parameters.*limit = 1;
+      expect(client_options(parameters).validate());
+      expect(listener_options(parameters).validate());
+    }
 
     expect(!listener_options({
                                  .common_parameters = {},
@@ -124,12 +145,12 @@ int main() {
                 .validate());
 
     expect(listener_options({
-                                .max_message_size = std::nullopt,
+                                .max_message_size = 64 * 1024,
                             })
                .validate());
 
     expect(client_options({
-                              .max_message_size = std::nullopt,
+                              .max_message_size = 64 * 1024,
                           })
                .validate());
 
@@ -701,20 +722,23 @@ int main() {
   };
 
   "payload limits accept the boundary and reject larger outgoing requests"_test = [&] {
-    // Cover both the empty-only limit and a positive inclusive limit.
-    for (size_t limit : {size_t{0}, size_t{4}}) {
+    // Both the message limit and the submission byte limit can require empty payloads.
+    for (const auto& parameters : {common_options::parameters{.max_message_size = 0},
+                                   common_options::parameters{.max_message_size = 4},
+                                   common_options::parameters{.max_pending_send_bytes = 0}}) {
+      const auto limit = std::min(parameters.max_message_size, parameters.max_pending_send_bytes);
       std::atomic<peer_id> client_peer{0};
       std::atomic<int> completions{0}, requests{0};
       std::atomic<bool> boundary_reply{false};
 
       pqrs::osx::xpc::listener listener(dispatcher,
-                                        listener_options({
-                                            .max_message_size = limit,
-                                        }));
+                                        listener_options(parameters));
       auto listener_request_connection = listener.connect({
           .request_received = [&](const auto& context,
                                   auto data) {
             auto token = context.reply;
+            auto oversized = std::make_shared<const std::vector<uint8_t>>(limit + 1, 42);
+            expect(listener.async_reply(token, oversized) == submission_result::permanent_failure);
             ++requests;
             expect(listener.async_reply(token,
                                         data) == submission_result::accepted);
@@ -723,9 +747,7 @@ int main() {
 
       pqrs::osx::xpc::client client(dispatcher,
                                     client_options({
-                                        .common_parameters = {
-                                            .max_message_size = limit,
-                                        },
+                                        .common_parameters = parameters,
                                         .client_parameters = {
                                             .endpoint = start_listener(listener),
                                         },
@@ -774,14 +796,14 @@ int main() {
     }
   };
 
-  "unlimited payloads round trip beyond the default limit"_test = [&] {
-    // Disable the payload limit on both sides and establish an echo connection.
+  "an explicit larger payload limit permits a round trip"_test = [&] {
+    constexpr size_t limit = 64 * 1024;
     std::atomic<peer_id> client_peer{0};
     std::atomic<bool> completed{false}, matches{false};
 
     pqrs::osx::xpc::listener listener(dispatcher,
                                       listener_options({
-                                          .max_message_size = std::nullopt,
+                                          .max_message_size = limit,
                                       }));
     auto listener_request_connection = listener.connect({
         .request_received = [&](const auto& context,
@@ -795,7 +817,7 @@ int main() {
     pqrs::osx::xpc::client client(dispatcher,
                                   client_options({
                                       .common_parameters = {
-                                          .max_message_size = std::nullopt,
+                                          .max_message_size = limit,
                                       },
                                       .client_parameters = {
                                           .endpoint = start_listener(listener),
@@ -810,12 +832,12 @@ int main() {
 
     client.async_start();
 
-    expect(wait_for("the unlimited-payload client to become ready", [&] {
+    expect(wait_for("the client with the larger payload limit to become ready", [&] {
       return client_peer != 0;
     })) << fatal;
 
-    // Round trip 64 KiB, exceeding the default 32 KiB limit, without changing the data.
-    auto payload = std::make_shared<const std::vector<uint8_t>>(64 * 1024, 42);
+    // Round trip at the configured limit, above the default 32 KiB.
+    auto payload = std::make_shared<const std::vector<uint8_t>>(limit, 42);
     expect(client.async_request({
                .id = client_peer,
                .data = payload,
@@ -1225,12 +1247,11 @@ int main() {
       const auto echo_payload = std::make_shared<const std::vector<uint8_t>>(1, 42);
       std::vector<reply_token> held_replies;
       std::atomic<peer_id> id = 0, listener_peer_id = 0;
-      std::atomic_size_t disabled_completions = 0;
       std::atomic_size_t connections = 0, invalidations = 0, failed = 0, unexpected = 0;
       std::atomic_size_t expired_deliveries = 0;
       std::atomic_bool echo_received = false;
 
-      listener listener(dispatcher, listener_options({.max_pending_request_count = 0}));
+      listener listener(dispatcher);
       auto listener_subscription = listener.connect({
           .peer_ready = [&](const auto& context) {
             listener_peer_id = context.id;
@@ -1270,10 +1291,6 @@ int main() {
         return connections == 1 && listener_peer_id != 0;
       })) << fatal;
 
-      expect(listener.async_request({listener_peer_id, echo_payload, [&](auto) {
-                                       ++disabled_completions;
-                                     }}) == submission_result::permanent_failure);
-
       const auto original_id = id.load();
       if (expires_in_queue) {
         auto blocked = std::make_shared<std::promise<void>>();
@@ -1307,7 +1324,6 @@ int main() {
         return failed == request_count && connections == 2 && invalidations == 1;
       })) << fatal;
       expect(unexpected.load() == 0_u);
-      expect(disabled_completions.load() == 0_u);
       expect(expired_deliveries.load() == 0_u);
       expect(id != original_id);
       expect(client.async_request({id, echo_payload, [&](auto result) {
