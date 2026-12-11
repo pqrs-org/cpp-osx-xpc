@@ -30,6 +30,17 @@ public:
       value.handle_reply(id, value.next_request_id_, event);
     });
   }
+  static session_id reopen_peer(transport<client_options>& value, peer_id id) {
+    __block session_id session = 0;
+    dispatch_sync(value.queue_, ^{
+      value.fail_peer(id, errc::connection_interrupted, transport<client_options>::peer_failure_action::interrupt);
+      if (auto peer = value.peers_.find(id)) {
+        value.mark_ready_for_communication(id, *peer);
+        session = peer->make_context(id).session;
+      }
+    });
+    return session;
+  }
   template <typename Options>
   static bool has_peer(transport<Options>& value, peer_id id) {
     __block bool result = false;
@@ -980,6 +991,108 @@ int main() {
     }));
 
     expect(retried.load());
+  };
+
+  "session-bound submissions reject an old session on a reused peer ID"_test = [&] {
+    std::atomic<peer_id> ready_peer{0};
+    std::atomic<session_id> ready_session{0};
+    std::atomic_int messages{0}, requests{0}, completions{0}, stale_completions{0};
+    auto data = std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{42});
+    listener service(dispatcher);
+    auto listener_subscription = service.connect({
+        .message_received = [&](const auto&, const auto&) {
+          ++messages;
+        },
+        .request_received = [&](const auto& context, auto data) {
+          ++requests;
+          expect(service.async_reply(context.reply, data) == submission_result::accepted);
+        },
+    });
+    impl::transport<client_options> connection(
+        dispatcher, client_options({
+                        .common_parameters = {},
+                        .client_parameters = {.endpoint = start_listener(service)},
+                    }));
+    auto client_subscription = connection.connect({
+        .peer_ready = [&](const auto& context) {
+          ready_session = context.session;
+          ready_peer = context.id;
+        },
+    });
+    connection.async_start();
+    expect(wait_for("a ready peer", [&] {
+      return ready_peer != 0;
+    })) << fatal;
+    const auto id = ready_peer.load();
+    const auto old_session = ready_session.load();
+    const auto new_session = impl::transport_test_access::reopen_peer(connection, id);
+    expect(new_session != old_session);
+    expect(wait_for("readiness for the replacement session", [&] {
+      return ready_session == new_session;
+    })) << fatal;
+
+    expect(connection.async_send(id, data, old_session) == submission_result::session_mismatch);
+    expect(connection.async_request({
+                                        .id = id,
+                                        .data = data,
+                                        .completion = [&](auto) {
+                                          ++stale_completions;
+                                        },
+                                    },
+                                    old_session) == submission_result::session_mismatch);
+    expect(connection.async_request_with_context({
+                                                     .id = id,
+                                                     .data = data,
+                                                     .completion = [&](auto, auto) {
+                                                       ++stale_completions;
+                                                     },
+                                                 },
+                                                 old_session) == submission_result::session_mismatch);
+
+    expect(connection.async_send(id, data, new_session) == submission_result::accepted);
+    expect(connection.async_request({
+                                        .id = id,
+                                        .data = data,
+                                        .completion = [&](auto result) {
+                                          expect(result && **result == *data);
+                                          ++completions;
+                                        },
+                                    },
+                                    new_session) == submission_result::accepted);
+    expect(connection.async_request_with_context({
+                                                     .id = id,
+                                                     .data = data,
+                                                     .completion = [&](auto result, auto context) {
+                                                       expect(result && **result == *data);
+                                                       expect(!context.ended_session);
+                                                       ++completions;
+                                                     },
+                                                 },
+                                                 new_session) == submission_result::accepted);
+    expect(wait_for("deliveries for the current session", [&] {
+      return messages >= 1 && completions >= 2;
+    }));
+    expect(messages.load() == 1);
+    expect(requests.load() == 2);
+    expect(stale_completions.load() == 0);
+  };
+
+  "a stale session does not schedule invalidation for a full send queue"_test = [] {
+    impl::send_submission_queue submissions(1, 1);
+    const auto current = std::make_shared<peer::session_identity>();
+    const auto old = std::make_shared<peer::session_identity>();
+    expect(submissions.reserve(1, 1, current->id, nullptr).result == submission_result::retryable);
+    submissions.mark_ready(1, current);
+
+    auto active = submissions.reserve(1, 1, current->id, nullptr);
+    expect(active.result == submission_result::accepted);
+    const auto stale = submissions.reserve(1, 1, old->id, nullptr);
+    expect(stale.result == submission_result::session_mismatch);
+    expect(!stale.session);
+    expect(!stale.reserved);
+
+    active.reserved.reset();
+    expect(submissions.reserve(1, 1, current->id, nullptr).result == submission_result::accepted);
   };
 
   "accepted request retains the ended session when cancelled before sending"_test = [&] {

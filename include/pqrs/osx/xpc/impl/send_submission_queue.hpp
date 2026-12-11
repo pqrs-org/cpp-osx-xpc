@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <pqrs/gsl.hpp>
 #include <unordered_map>
 
@@ -55,6 +56,7 @@ public:
       : max_count_(max_count), max_bytes_(max_bytes) {}
 
   [[nodiscard]] admission reserve(peer_id id, size_t size,
+                                  std::optional<session_id> expected_session,
                                   const std::weak_ptr<peer::session_identity>* reply_session) {
     if (size > max_bytes_) {
       return {};
@@ -65,6 +67,9 @@ public:
     auto session = it == usage_->ready_sessions.end() ? nullptr : it->second.session.lock();
     if (!session) {
       return {.result = submission_result::retryable};
+    }
+    if (expected_session && session->id != *expected_session) {
+      return {.result = submission_result::session_mismatch};
     }
     if (reply_session && reply_session->lock() != session) {
       return {};

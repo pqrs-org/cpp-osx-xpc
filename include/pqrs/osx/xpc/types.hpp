@@ -21,7 +21,8 @@ namespace pqrs::osx::xpc {
 enum class submission_result {
   accepted,
   // A send or request has no ready peer, or pending submissions leave too
-  // little room in the queue. Retry with the peer ID from the next peer_ready.
+  // little room in the queue. Use the peer ID and session from peer_ready for
+  // a new submission.
   retryable,
 
   // Examples include a payload above max_message_size, a payload too large
@@ -29,6 +30,10 @@ enum class submission_result {
   // Replies also fail permanently if the token was already submitted or the
   // original session is unavailable or being closed due to congestion.
   permanent_failure,
+
+  // The peer is ready for a different session. This rejection leaves that
+  // session active. Use the latest peer_ready context for a new submission.
+  session_mismatch,
 };
 
 using peer_id = uint64_t;

@@ -192,7 +192,14 @@ public:
   // until the queued work completes. If its session closes, it is discarded.
   [[nodiscard]] submission_result async_send(peer_id id,
                                              pqrs::not_null_shared_ptr_t<const std::vector<uint8_t>> data) {
-    auto admission = reserve_submission(id, data->size());
+    return async_send(id, std::move(data), std::nullopt);
+  }
+
+  // Pass the session from peer_ready to restrict acceptance to that session.
+  [[nodiscard]] submission_result async_send(peer_id id,
+                                             pqrs::not_null_shared_ptr_t<const std::vector<uint8_t>> data,
+                                             std::optional<session_id> expected_session) {
+    auto admission = reserve_submission(id, data->size(), expected_session);
     if (!admission.reserved) {
       return admission.result;
     }
@@ -220,13 +227,23 @@ public:
   };
 
   [[nodiscard]] submission_result async_request(async_request_parameters parameters) {
+    return async_request(std::move(parameters), std::nullopt);
+  }
+
+  [[nodiscard]] submission_result async_request(async_request_parameters parameters,
+                                                std::optional<session_id> expected_session) {
     completion_with_context callback;
     if (parameters.completion) {
       callback = [completion = std::move(parameters.completion)](request_result result, request_completion_context) {
         completion(std::move(result));
       };
     }
-    return async_request_with_context({parameters.id, std::move(parameters.data), std::move(callback)});
+    return async_request_with_context({
+                                          .id = parameters.id,
+                                          .data = std::move(parameters.data),
+                                          .completion = std::move(callback),
+                                      },
+                                      expected_session);
   }
 
   struct async_request_with_context_parameters final {
@@ -237,10 +254,16 @@ public:
 
   // Only accepted requests invoke the completion. The deadline starts at
   // submission. Expiration before sending or while awaiting a reply closes
-  // the peer, as does exceeding max_pending_request_count.
+  // the peer, as does exceeding max_pending_request_count. Pass the session
+  // from peer_ready to restrict acceptance to that session.
   [[nodiscard]] submission_result async_request_with_context(async_request_with_context_parameters parameters) {
+    return async_request_with_context(std::move(parameters), std::nullopt);
+  }
+
+  [[nodiscard]] submission_result async_request_with_context(async_request_with_context_parameters parameters,
+                                                             std::optional<session_id> expected_session) {
     const auto deadline = std::chrono::steady_clock::now() + options_.common_parameters.request_timeout;
-    auto admission = reserve_submission(parameters.id, parameters.data->size());
+    auto admission = reserve_submission(parameters.id, parameters.data->size(), expected_session);
     if (!admission.reserved) {
       return admission.result;
     }
@@ -296,7 +319,7 @@ public:
       return submission_result::permanent_failure;
     }
 
-    auto admission = reserve_submission(state.peer, data->size(), &state.session);
+    auto admission = reserve_submission(state.peer, data->size(), std::nullopt, &state.session);
     if (!admission.reserved) {
       return submission_result::permanent_failure;
     }
@@ -345,7 +368,8 @@ public:
 
 private:
   send_submission_queue::admission reserve_submission(
-      peer_id id, size_t size, const std::weak_ptr<peer::session_identity>* reply_session = nullptr) {
+      peer_id id, size_t size, std::optional<session_id> expected_session,
+      const std::weak_ptr<peer::session_identity>* reply_session = nullptr) {
     if (stopped_ || failed_->load()) {
       return {};
     }
@@ -353,7 +377,7 @@ private:
       return {};
     }
 
-    auto admission = send_submissions_.reserve(id, size, reply_session);
+    auto admission = send_submissions_.reserve(id, size, expected_session, reply_session);
     if (admission.result == submission_result::retryable && admission.session) {
       async_invalidate_congested_peer(id, admission.session);
     }
