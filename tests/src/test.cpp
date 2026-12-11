@@ -1,15 +1,18 @@
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <boost/ut.hpp>
 #include <cerrno>
 #include <cstdint>
 #include <future>
 #include <iostream>
+#include <optional>
 #include <pqrs/osx/xpc.hpp>
 #include <string_view>
 #include <thread>
 #include <type_traits>
 #include <unistd.h>
+#include <unordered_set>
 #include <vector>
 
 using namespace std::chrono_literals;
@@ -22,6 +25,16 @@ public:
   static void enqueue(transport<Options>& value, dispatch_block_t block) {
     dispatch_async(value.queue_, block);
   }
+  static void enqueue_throwing_notification(transport<listener_options>& value) {
+    value.enqueue_notification([] {
+      throw std::runtime_error("listener notification failed");
+    });
+  }
+
+  static bool has_failed(const transport<listener_options>& value) {
+    return value.lifecycle_->load() == transport<listener_options>::lifecycle_state::failure_pending;
+  }
+
   template <typename Options>
   static void deliver_invalid_reply(transport<Options>& value, peer_id id) {
     dispatch_sync(value.queue_, ^{
@@ -2020,6 +2033,241 @@ int main() {
     std::this_thread::sleep_for(100ms);
     expect(terminations == 1);
     expect(session_ends == 0);
+  };
+
+  "async_stop completes after client and listener session cleanup"_test = [&] {
+    std::atomic_size_t listener_starts{0}, client_starts{0}, received{0};
+    std::atomic<peer_id> first_peer{0};
+    std::atomic<session_id> first_session{0};
+    std::unordered_set<session_id> listener_sessions;
+    std::size_t client_ends = 0;
+    std::optional<reply_token> pending_reply;
+    std::promise<void> request_cancelled;
+    std::promise<std::size_t> client_stopped, listener_stopped, listener_stopped_again;
+    listener service(dispatcher);
+    auto listener_subscription = service.connect({
+        .session_started = [&](const auto& context) {
+          listener_sessions.insert(context.session);
+          ++listener_starts;
+        },
+        .session_ended = [&](const auto& context, const auto&) {
+          expect(listener_sessions.erase(context.session) == 1_u);
+        },
+        .request_received = [&](const auto& context, const auto&) {
+          // Keep the request pending until the client cancels it.
+          pending_reply = context.reply;
+          ++received;
+        },
+    });
+    auto throwing_subscription = service.connect({
+        .session_ended = [](const auto&, const auto& error) {
+          if (error == make_error_code(errc::cancelled)) {
+            throw std::runtime_error("session cleanup failed");
+          }
+        },
+    });
+
+    const client_options options({
+        .common_parameters = {.request_timeout = 30s},
+        .client_parameters = {.endpoint = start_listener(service)},
+    });
+    constexpr auto client_count = 3uz;
+    std::array<std::unique_ptr<client>, client_count> clients;
+    std::array<pqrs::signal_slot::scoped_connection, client_count> subscriptions;
+    for (std::size_t i = 0; i < client_count; ++i) {
+      clients[i] = std::make_unique<client>(dispatcher, options);
+      subscriptions[i] = clients[i]->connect({
+          .session_started = [&, i](const auto& context) {
+            if (i == 0) {
+              first_peer = context.id;
+              first_session = context.session;
+            }
+            ++client_starts;
+          },
+          .session_ended = [&, i](const auto& context, const auto& error) {
+            if (i == 0) {
+              expect(context.session == first_session.load());
+              expect(error == make_error_code(errc::cancelled));
+              ++client_ends;
+            }
+          },
+      });
+      clients[i]->async_start();
+    }
+
+    expect(wait_for("all XPC sessions to start", [&] {
+      return client_starts == client_count && listener_starts == client_count;
+    })) << fatal;
+
+    auto pending_request = request_cancelled.get_future();
+    auto payload = pqrs::not_null_shared_ptr_t<const std::vector<uint8_t>>(std::make_shared<const std::vector<uint8_t>>());
+    expect(clients.front()->async_request_with_context({
+               .id = first_peer.load(),
+               .data = payload,
+               .completion = [&](auto result, auto context) {
+                 expect(!result && result.error() == make_error_code(errc::cancelled));
+                 expect(context.ended_session == first_session.load());
+                 request_cancelled.set_value();
+               },
+           }) == submission_result::accepted);
+    expect(wait_for("a pending XPC request", [&] {
+      return received.load() == 1;
+    })) << fatal;
+
+    auto client_stop = client_stopped.get_future();
+    clients.front()->async_stop([&] {
+      expect(clients.front()->dispatcher_thread());
+      client_stopped.set_value(client_ends);
+    });
+    expect(client_stop.wait_for(5s) == std::future_status::ready) << fatal;
+    expect(client_stop.get() == 1_u);
+    expect(pending_request.wait_for(0s) == std::future_status::ready);
+    expect(clients.front()->async_send(first_peer.load(), payload) == submission_result::permanent_failure);
+    clients.front().reset();
+
+    auto listener_stop = listener_stopped.get_future();
+    service.async_stop([&] {
+      expect(service.dispatcher_thread());
+      listener_stopped.set_value(listener_sessions.size());
+    });
+    auto repeated_listener_stop = listener_stopped_again.get_future();
+    service.async_stop([&] {
+      listener_stopped_again.set_value(listener_sessions.size());
+    });
+    expect(listener_stop.wait_for(5s) == std::future_status::ready) << fatal;
+    expect(repeated_listener_stop.wait_for(5s) == std::future_status::ready) << fatal;
+    expect(listener_stop.get() == 0_u);
+    expect(repeated_listener_stop.get() == 0_u);
+    expect(!service.copy_endpoint());
+  };
+
+  "async_stop rejects submissions before queued shutdown begins"_test = [&] {
+    using access = impl::transport_test_access;
+
+    std::promise<peer_id> ready;
+    std::promise<bool> stopped;
+    std::atomic_bool request_completed{false};
+    listener service(dispatcher);
+    impl::transport<client_options> connection(dispatcher, client_options({
+                                                               .client_parameters = {.endpoint = start_listener(service)},
+                                                           }));
+    auto subscription = connection.connect({
+        .session_started = [&](const auto& context) {
+          ready.set_value(context.id);
+        },
+    });
+    auto ready_result = ready.get_future();
+    connection.async_start();
+    expect(ready_result.wait_for(5s) == std::future_status::ready) << fatal;
+    const auto id = ready_result.get();
+
+    std::promise<void> release;
+    auto released = release.get_future().share();
+    access::enqueue(connection, ^{
+      released.wait();
+    });
+
+    auto payload = std::make_shared<const std::vector<uint8_t>>();
+    expect(connection.async_request({
+               .id = id,
+               .data = payload,
+               .completion = [&](auto) {
+                 request_completed = true;
+               },
+           }) == submission_result::accepted);
+    auto stopped_result = stopped.get_future();
+    connection.async_stop([&] {
+      stopped.set_value(request_completed.load());
+    });
+    expect(connection.async_request({
+               .id = id,
+               .data = payload,
+               .completion = [](auto) {
+                 expect(false);
+               },
+           }) == submission_result::permanent_failure);
+    expect(connection.async_send(id, payload) == submission_result::permanent_failure);
+    release.set_value();
+
+    if (expect(stopped_result.wait_for(5s) == std::future_status::ready)) {
+      expect(stopped_result.get());
+    }
+  };
+
+  "async_stop completes queued failure cleanup before notification"_test = [&] {
+    using access = impl::transport_test_access;
+
+    std::promise<bool> stopped, stopped_again;
+    std::size_t recoveries = 0;
+    impl::transport<listener_options> service(dispatcher, listener_options{});
+    auto subscription = service.connect({
+        .listener_recovery_required = [&](const auto& request) {
+          expect(request.error == make_error_code(errc::unexpected_exception));
+          ++recoveries;
+        },
+    });
+    expect(static_cast<bool>(start_listener(service)));
+
+    std::promise<void> release_stop, release_recovery;
+    auto stop_released = release_stop.get_future().share();
+    auto recovery_released = release_recovery.get_future().share();
+    access::enqueue(service, ^{
+      stop_released.wait();
+    });
+
+    // Leave the normal recovery block behind the stop and the second barrier.
+    auto stopped_result = stopped.get_future();
+    service.async_stop([&] {
+      stopped.set_value(recoveries == 1);
+    });
+    auto repeated_stop = stopped_again.get_future();
+    service.async_stop([&] {
+      stopped_again.set_value(recoveries == 1);
+    });
+    access::enqueue(service, ^{
+      recovery_released.wait();
+    });
+    access::enqueue_throwing_notification(service);
+    expect(wait_for("the dispatcher to record the XPC failure", [&] {
+      return access::has_failed(service);
+    }));
+    release_stop.set_value();
+
+    const auto status = stopped_result.wait_for(5s);
+    const auto repeated_status = repeated_stop.wait_for(5s);
+    release_recovery.set_value();
+    if (expect(repeated_status == std::future_status::ready)) {
+      expect(repeated_stop.get());
+    }
+    if (expect(status == std::future_status::ready)) {
+      expect(stopped_result.get());
+    }
+    expect(!service.copy_endpoint());
+  };
+
+  "async_stop before start is permanent and repeatable"_test = [&] {
+    std::promise<void> first_stop, second_stop;
+    auto first = first_stop.get_future();
+    auto second = second_stop.get_future();
+    std::atomic_size_t starts{0};
+    listener service(dispatcher);
+    auto subscription = service.connect({
+        .listener_started = [&] {
+          ++starts;
+        },
+    });
+
+    service.async_stop([&] {
+      first_stop.set_value();
+    });
+    service.async_start();
+    service.async_stop([&] {
+      second_stop.set_value();
+    });
+    expect(first.wait_for(5s) == std::future_status::ready);
+    expect(second.wait_for(5s) == std::future_status::ready);
+    expect(starts.load() == 0_u);
+    expect(!service.copy_endpoint());
   };
 
   "listener reports setup failure before a session starts"_test = [&] {

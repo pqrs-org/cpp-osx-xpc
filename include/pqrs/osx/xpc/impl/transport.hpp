@@ -24,6 +24,7 @@
 #include <expected>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <pqrs/dispatcher.hpp>
 #include <pqrs/gsl.hpp>
@@ -95,6 +96,17 @@ template <typename Options>
 class transport : public pqrs::dispatcher::extra::dispatcher_client {
   friend class transport_test_access;
 
+  // The transport queue owns shutdown. The dispatcher can claim failure
+  // before its cleanup block runs on that queue.
+  enum class lifecycle_state {
+    active,
+    stopping,
+    stopped,
+    recovery_required,
+    failure_pending,
+    failed,
+  };
+
   pqrs::dispatcher::extra::dispatcher_client_constructor_exception_guard constructor_guard_{*this};
 
 public:
@@ -103,8 +115,9 @@ public:
   // All handlers and completions run on the supplied dispatcher. Empty handlers
   // are skipped. Keep the connection alive while its handlers are needed.
   // Reset it and destroy or recreate the transport outside signal delivery.
-  // If a handler throws, the remaining subscribers receive that notification
-  // before the first exception is reported to the recovery path.
+  // If a handler throws, the remaining subscribers still receive that notification.
+  // During explicit stop, exceptions are logged so cleanup can finish. In normal
+  // operation, the first exception triggers recovery.
   // session_started reports a peer ready for application messages.
   // session_ended reports the end of an established session. Use context.session
   // to correlate these notifications and failures of pending requests.
@@ -162,7 +175,7 @@ public:
     dispatch_async(
         queue_,
         ^{
-          if (started_) {
+          if (started_ || !is_active()) {
             return;
           }
 
@@ -173,6 +186,36 @@ public:
           });
 
           tick();
+        });
+  }
+
+  // Permanently stop this instance and reject subsequent submissions. Completion
+  // runs on the dispatcher after session_ended for the announced sessions.
+  // Retain the instance, subscriptions, and running dispatcher until completion.
+  // Terminal failures use their recovery notifications.
+  void async_stop(std::function<void()> completion = {}) {
+    auto callback = completion ? std::make_shared<const std::function<void()>>(std::move(completion)) : nullptr;
+    std::lock_guard lock(submission_mutex_);
+    stop_requested_ = true;
+    dispatch_async(
+        queue_,
+        ^{
+          try {
+            stop();
+          } catch (...) {
+            stop_on_unexpected_exception();
+          }
+
+          if (callback) {
+            try {
+              enqueue_notification([callback] {
+                (*callback)();
+              },
+                                   true);
+            } catch (...) {
+              stop_on_unexpected_exception();
+            }
+          }
         });
   }
 
@@ -202,6 +245,7 @@ public:
   [[nodiscard]] submission_result async_send(peer_id id,
                                              pqrs::not_null_shared_ptr_t<const std::vector<uint8_t>> data,
                                              std::optional<session_id> expected_session) {
+    std::lock_guard lock(submission_mutex_);
     auto admission = reserve_submission(id, data->size(), expected_session);
     if (!admission.reserved) {
       return admission.result;
@@ -266,7 +310,11 @@ public:
   [[nodiscard]] submission_result async_request_with_context(async_request_with_context_parameters parameters,
                                                              std::optional<session_id> expected_session) {
     const auto deadline = std::chrono::steady_clock::now() + options_.common_parameters.request_timeout;
-    auto admission = reserve_submission(parameters.id, parameters.data->size(), expected_session);
+    // Block capture must only copy a shared pointer while the submission lock
+    // is held. A completion's copy constructor may run user code.
+    auto request = std::make_shared<const async_request_with_context_parameters>(std::move(parameters));
+    std::lock_guard lock(submission_mutex_);
+    auto admission = reserve_submission(request->id, request->data->size(), expected_session);
     if (!admission.reserved) {
       return admission.result;
     }
@@ -276,6 +324,7 @@ public:
         ^{
           static_cast<void>(admission.reserved);
           run_guarded([&] {
+            const auto& parameters = *request;
             auto peer = find_ready_peer(parameters.id, admission.session);
             if (!peer) {
               const request_completion_context context{
@@ -317,7 +366,7 @@ public:
   [[nodiscard]] submission_result async_reply(reply_token token,
                                               pqrs::not_null_shared_ptr_t<const std::vector<uint8_t>> data) {
     auto& state = *token.state_;
-    std::lock_guard lock(state.submission_mutex);
+    std::scoped_lock lock(submission_mutex_, state.submission_mutex);
     if (state.submitted) {
       return submission_result::permanent_failure;
     }
@@ -370,10 +419,11 @@ public:
   }
 
 private:
+  // Called with submission_mutex_ held through queue submission.
   send_submission_queue::admission reserve_submission(
       peer_id id, size_t size, std::optional<session_id> expected_session,
       const std::weak_ptr<peer::session_identity>* reply_session = nullptr) {
-    if (stopped_ || failed_->load()) {
+    if (stop_requested_ || !is_active()) {
       return {};
     }
     if (size > options_.common_parameters.max_message_size) {
@@ -404,6 +454,29 @@ private:
             }
           });
         });
+  }
+
+  [[nodiscard]] bool is_active() const noexcept {
+    return lifecycle_->load() == lifecycle_state::active;
+  }
+
+  void stop() {
+    auto expected = lifecycle_state::active;
+    if (!lifecycle_->compare_exchange_strong(expected, lifecycle_state::stopping)) {
+      if (expected == lifecycle_state::failure_pending) {
+        // Finish the claimed failure before posting stop completion.
+        stop_on_unexpected_exception();
+      }
+      return;
+    }
+
+    if constexpr (is_listener()) {
+      role_storage_.listener.cancel();
+    }
+    for (auto id : peers_.ids()) {
+      invalidate(id, errc::cancelled);
+    }
+    lifecycle_->store(lifecycle_state::stopped);
   }
 
   void clear_peers() {
@@ -442,7 +515,8 @@ private:
   // All transport state changes run on queue_. Never unwind into libdispatch.
   template <typename Function>
   void run_guarded(Function&& function) noexcept {
-    if (failed_->load()) {
+    const auto state = lifecycle_->load();
+    if (state != lifecycle_state::active && state != lifecycle_state::recovery_required) {
       return;
     }
 
@@ -455,12 +529,14 @@ private:
 
   void stop_on_unexpected_exception() noexcept {
     try {
-      if (stopped_) {
+      const auto state = lifecycle_->load();
+      if (state != lifecycle_state::active &&
+          state != lifecycle_state::stopping &&
+          state != lifecycle_state::failure_pending) {
         return;
       }
 
-      stopped_ = true;
-      failed_->store(true);
+      lifecycle_->store(lifecycle_state::failed);
       // Stop potentially partially updated state without replaying messages.
       if constexpr (is_listener()) {
         role_storage_.listener.cancel();
@@ -526,11 +602,11 @@ private:
   void terminate_listener(errc error)
     requires(std::is_same_v<Options, listener_options>)
   {
-    if (stopped_) {
+    auto expected = lifecycle_state::active;
+    if (!lifecycle_->compare_exchange_strong(expected, lifecycle_state::recovery_required)) {
       return;
     }
 
-    stopped_ = true;
     role_storage_.listener.cancel();
     clear_peers();
 
@@ -548,14 +624,12 @@ private:
                         std::optional<peer_id> invalidated_peer = std::nullopt)
     requires(std::is_same_v<Options, client_options>)
   {
-    if (stopped_) {
+    auto expected = lifecycle_state::active;
+    if (!lifecycle_->compare_exchange_strong(expected, lifecycle_state::recovery_required)) {
       return;
     }
 
-    stopped_ = true;
-
-    // Invalidation is performed after stopped_ is set so a terminal peer
-    // failure cannot schedule an automatic connection retry.
+    // Invalidate after leaving the active state to suppress automatic retry.
     if (invalidated_peer) {
       invalidate(*invalidated_peer,
                  error);
@@ -613,17 +687,24 @@ private:
   }
 
   template <typename Function>
-  void enqueue_notification(Function&& function) {
-    enqueue_to_dispatcher([this, failed = failed_, function = std::forward<Function>(function)] {
-      if (failed->load()) {
+  void enqueue_notification(Function&& function, bool deliver_after_failure = false) {
+    enqueue_to_dispatcher([this, lifecycle = lifecycle_, function = std::forward<Function>(function), deliver_after_failure] {
+      const auto state = lifecycle->load();
+      if (!deliver_after_failure &&
+          (state == lifecycle_state::failure_pending || state == lifecycle_state::failed)) {
         return;
       }
 
       try {
         function();
       } catch (...) {
-        // Stop subsequent notifications immediately, before queue_ handles it.
-        failed->store(true);
+        auto expected = lifecycle_state::active;
+        if (deliver_after_failure ||
+            !lifecycle->compare_exchange_strong(expected, lifecycle_state::failure_pending)) {
+          // Shutdown already owns the transport. Let its callbacks drain.
+          std::fputs("XPC shutdown callback threw an exception\n", stderr);
+          return;
+        }
         auto alive = alive_;
         dispatch_async(
             queue_,
@@ -758,7 +839,7 @@ private:
               // connection is resumed, cancelled, and released by RAII.
               auto peer_connection = connection::from_peer(static_cast<xpc_connection_t>(event));
 
-              if (stopped_ ||
+              if (!is_active() ||
                   peers_.size() >= options_.listener_parameters.max_peer_count) {
                 return;
               }
@@ -1182,19 +1263,21 @@ private:
           notify<&handlers::session_ended>(context,
                                            error);
         });
-      } else if constexpr (is_listener()) {
-        enqueue_notification([this, context, error] {
-          notify<&handlers::peer_setup_failed>(context,
-                                               error);
-        });
-      } else if (!stopped_) {
-        enqueue_notification([this, error] {
-          notify<&handlers::connection_retry_scheduled>(error);
-        });
+      } else if (is_active()) {
+        if constexpr (is_listener()) {
+          enqueue_notification([this, context, error] {
+            notify<&handlers::peer_setup_failed>(context,
+                                                 error);
+          });
+        } else {
+          enqueue_notification([this, error] {
+            notify<&handlers::connection_retry_scheduled>(error);
+          });
+        }
       }
 
       if constexpr (!is_listener()) {
-        if (action == peer_failure_action::invalidate && !stopped_) {
+        if (action == peer_failure_action::invalidate && is_active()) {
           reconnect_at_ = std::chrono::steady_clock::now() + reconnect_interval();
         }
       }
@@ -1216,7 +1299,7 @@ private:
                    errc::request_timeout);
       }
 
-      if (!stopped_ &&
+      if (is_active() &&
           !is_listener() &&
           peers_.empty() &&
           now >= reconnect_at_) {
@@ -1225,8 +1308,7 @@ private:
     });
 
     // tick can stop during its work. Do not reserve another timer in that case.
-    if (stopped_ ||
-        failed_->load()) {
+    if (!is_active()) {
       return;
     }
 
@@ -1250,12 +1332,14 @@ private:
 
   dispatch_queue_t queue_{nullptr};
   pqrs::not_null_shared_ptr_t<bool> alive_{std::make_shared<bool>(true)}; // only accessed on queue_
-  pqrs::not_null_shared_ptr_t<std::atomic<bool>> failed_{std::make_shared<std::atomic<bool>>(false)};
-  std::atomic<bool> stopped_{false}; // set on queue_ after a terminal failure
+  pqrs::not_null_shared_ptr_t<std::atomic<lifecycle_state>> lifecycle_{
+      std::make_shared<std::atomic<lifecycle_state>>(lifecycle_state::active)};
   bool started_{false};
   const pqrs::not_null_shared_ptr_t<notification_signal> notifications_ = std::make_shared<notification_signal>();
   [[no_unique_address]] transport_role_storage<Options> role_storage_;
   peers peers_;
+  std::mutex submission_mutex_;
+  bool stop_requested_{false}; // protected by submission_mutex_
   send_submission_queue send_submissions_{options_.common_parameters.max_pending_send_count,
                                           options_.common_parameters.max_pending_send_bytes};
   const pqrs::not_null_shared_ptr_t<std::atomic_size_t> pending_receive_count_{std::make_shared<std::atomic_size_t>(0)};
