@@ -285,12 +285,13 @@ public:
         completion(std::move(result));
       };
     }
-    return async_request_with_context({
-                                          .id = parameters.id,
-                                          .data = std::move(parameters.data),
-                                          .completion = std::move(callback),
-                                      },
-                                      expected_session);
+    return async_request_with_context(
+        {
+            .id = parameters.id,
+            .data = std::move(parameters.data),
+            .completion = std::move(callback),
+        },
+        expected_session);
   }
 
   struct async_request_with_context_parameters final {
@@ -407,11 +408,17 @@ public:
     return submission_result::accepted;
   }
 
-  void async_cancel_peer(peer_id id) {
+  // Pass the session from the peer context to cancel only that session.
+  // The check runs on the transport queue immediately before invalidation.
+  void async_cancel_peer(peer_id id, session_id expected_session) {
     dispatch_async(
         queue_,
         ^{
           run_guarded([&] {
+            auto peer = peers_.find(id);
+            if (!peer || peer->make_context(id).session != expected_session) {
+              return;
+            }
             invalidate(id,
                        errc::cancelled);
           });

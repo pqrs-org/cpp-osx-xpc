@@ -43,16 +43,15 @@ public:
       value.handle_reply(id, value.next_request_id_, event);
     });
   }
+  // Call on the transport queue to simulate interruption and readiness with
+  // the same peer ID, as happens when XPC reuses the connection.
   static session_id reopen_peer(transport<client_options>& value, peer_id id) {
-    __block session_id session = 0;
-    dispatch_sync(value.queue_, ^{
-      value.fail_peer(id, errc::connection_interrupted, transport<client_options>::peer_failure_action::interrupt);
-      if (auto peer = value.peers_.find(id)) {
-        value.mark_ready_for_communication(id, *peer);
-        session = peer->make_context(id).session;
-      }
-    });
-    return session;
+    value.fail_peer(id, errc::connection_interrupted, transport<client_options>::peer_failure_action::interrupt);
+    if (auto peer = value.peers_.find(id)) {
+      value.mark_ready_for_communication(id, *peer);
+      return peer->make_context(id).session;
+    }
+    return 0;
   }
   template <typename Options>
   static bool has_peer(transport<Options>& value, peer_id id) {
@@ -1006,9 +1005,9 @@ int main() {
     expect(retried.load());
   };
 
-  "session-bound submissions reject an old session on a reused peer ID"_test = [&] {
+  "session-bound submissions and cancellation handle a reused peer ID"_test = [&] {
     std::atomic<peer_id> ready_peer{0};
-    std::atomic<session_id> ready_session{0}, ended_session{0};
+    std::atomic<session_id> ready_session{0}, ended_session{0}, cancelled_session{0};
     std::atomic_int messages{0}, requests{0}, completions{0}, stale_completions{0};
     auto data = std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{42});
     listener service(dispatcher);
@@ -1032,8 +1031,12 @@ int main() {
           ready_peer = context.id;
         },
         .session_ended = [&](const auto& context, const auto& error) {
-          expect(error == make_error_code(errc::connection_interrupted));
-          ended_session = context.session;
+          if (error == make_error_code(errc::cancelled)) {
+            cancelled_session = context.session;
+          } else {
+            expect(error == make_error_code(errc::connection_interrupted));
+            ended_session = context.session;
+          }
         },
     });
     connection.async_start();
@@ -1042,8 +1045,23 @@ int main() {
     })) << fatal;
     const auto id = ready_peer.load();
     const auto old_session = ready_session.load();
-    const auto new_session = impl::transport_test_access::reopen_peer(connection, id);
-    expect(new_session != old_session);
+    std::promise<void> release;
+    auto released = std::make_shared<std::future<void>>(release.get_future());
+    auto reopened = std::make_shared<std::promise<session_id>>();
+    auto reopened_future = reopened->get_future();
+    auto transport = &connection;
+    impl::transport_test_access::enqueue(connection, ^{
+      released->wait();
+      reopened->set_value(impl::transport_test_access::reopen_peer(*transport, id));
+    });
+    // Submit the cancellation while the old session is still current, then
+    // let the queued reconnect run before the cancellation reaches the peer.
+    connection.async_cancel_peer(id, old_session);
+    release.set_value();
+    expect(reopened_future.wait_for(5s) == std::future_status::ready) << fatal;
+    const auto new_session = reopened_future.get();
+    expect(new_session != 0 && new_session != old_session);
+    expect(impl::transport_test_access::has_peer(connection, id)) << fatal;
     expect(wait_for("readiness for the replacement session", [&] {
       return ready_session == new_session;
     })) << fatal;
@@ -1094,6 +1112,13 @@ int main() {
     expect(messages.load() == 1);
     expect(requests.load() == 2);
     expect(stale_completions.load() == 0);
+    expect(cancelled_session.load() == 0);
+
+    connection.async_cancel_peer(id, new_session);
+    expect(wait_for("the matching session to be cancelled", [&] {
+      return cancelled_session == new_session;
+    }));
+    expect(!impl::transport_test_access::has_peer(connection, id));
   };
 
   "a stale session does not schedule invalidation for a full send queue"_test = [] {
@@ -1150,7 +1175,7 @@ int main() {
     blocked->get_future().wait();
     // The cancel is ahead of the request on the native queue, but the
     // submission still sees the session as ready while the queue is blocked.
-    client.async_cancel_peer(original_peer);
+    client.async_cancel_peer(original_peer, original_session);
     auto submission = client.async_request_with_context({
         .id = original_peer,
         .data = std::make_shared<const std::vector<uint8_t>>(),
