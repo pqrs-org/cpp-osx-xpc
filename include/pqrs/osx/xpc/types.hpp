@@ -21,7 +21,7 @@ namespace pqrs::osx::xpc {
 enum class submission_result {
   accepted,
   // A send or request has no ready peer, or pending submissions leave too
-  // little room in the queue. Use the peer ID and session from peer_ready for
+  // little room in the queue. Use the peer ID and session from session_started for
   // a new submission.
   retryable,
 
@@ -32,7 +32,7 @@ enum class submission_result {
   permanent_failure,
 
   // The peer is ready for a different session. This rejection leaves that
-  // session active. Use the latest peer_ready context for a new submission.
+  // session active. Use the latest session_started context for a new submission.
   session_mismatch,
 };
 
@@ -40,7 +40,7 @@ using peer_id = uint64_t;
 using session_id = uint64_t;
 
 // Set only when this failure belongs to an ended peer session. It matches
-// the ID in peer_interrupted or peer_invalidated, regardless of delivery order.
+// the ID in session_ended, regardless of delivery order.
 // Submission rejection is returned directly and has no completion context.
 struct request_completion_context final {
   std::optional<session_id> ended_session;

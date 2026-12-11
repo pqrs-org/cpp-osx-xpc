@@ -55,6 +55,9 @@ int main() {
           std::cerr << "Listener recovery required: " << request.error.message() << '\n';
           finish_listener(false);
         },
+        .peer_setup_failed = [](const auto&, const auto& error) {
+          std::cerr << "Peer setup failed: " << error.message() << '\n';
+        },
         .request_received = [&](const auto& context, auto data) {
           auto reply = context.reply;
           if (listener.async_reply(reply, data) != submission_result::accepted) {
@@ -88,29 +91,31 @@ int main() {
           std::cerr << "Connection retry scheduled: " << error.message() << '\n';
           finish(1);
         },
-        .peer_ready = [&](const auto& context) {
+        .session_started = [&](const auto& context) {
           auto id = context.id;
           const std::string message = "Hello from cpp-osx-xpc!";
           auto data = std::make_shared<const std::vector<uint8_t>>(message.begin(),
                                                                    message.end());
           auto submission = client.async_request({
-              .id = id,
-              .data = data,
-              .completion = [&, message](auto reply) {
-                if (!reply) {
-                  std::cerr << "Request failed: " << reply.error().message() << '\n';
-                  finish(1);
-                } else if (std::string((*reply)->begin(), (*reply)->end()) != message) {
-                  std::cerr << "Unexpected echo reply\n";
-                  finish(1);
-                } else {
-                  std::cout << "Echo reply: " << message << '\n';
-                  finish(0);
-                }
-              },
-          });
-          if (submission == submission_result::retryable) {
-            // peer_ready submits a new request if the connection recovers.
+                                                     .id = id,
+                                                     .data = data,
+                                                     .completion = [&, message](auto reply) {
+                                                       if (!reply) {
+                                                         std::cerr << "Request failed: " << reply.error().message() << '\n';
+                                                         finish(1);
+                                                       } else if (std::string((*reply)->begin(), (*reply)->end()) != message) {
+                                                         std::cerr << "Unexpected echo reply\n";
+                                                         finish(1);
+                                                       } else {
+                                                         std::cout << "Echo reply: " << message << '\n';
+                                                         finish(0);
+                                                       }
+                                                     },
+                                                 },
+                                                 context.session);
+          if (submission == submission_result::retryable ||
+              submission == submission_result::session_mismatch) {
+            // session_started submits a new request when a replacement session is ready.
             std::cerr << "Request can be retried on a ready peer\n";
           } else if (submission == submission_result::permanent_failure) {
             std::cerr << "Request submission permanently rejected\n";

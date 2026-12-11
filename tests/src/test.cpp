@@ -543,7 +543,7 @@ int main() {
                                       }));
     expect(!listener.connect({}).connected());
     auto removed_connection = listener.connect({
-        .peer_ready = [&](const auto&) {
+        .session_started = [&](const auto&) {
           ++removed_callbacks;
         },
         .request_received = [&](const auto&, const auto&) {
@@ -554,12 +554,12 @@ int main() {
     removed_connection.reset();
 
     auto observer_connection = listener.connect({
-        .peer_ready = [&](const auto&) {
+        .session_started = [&](const auto&) {
           ++observed_peers;
         },
     });
     auto listener_connection = listener.connect({
-        .peer_ready = [&](const auto& context) {
+        .session_started = [&](const auto& context) {
           auto id = context.id;
           listener_peer = id;
           expect(context.identity.has_value());
@@ -589,7 +589,7 @@ int main() {
                                       },
                                   }));
     auto client_connection = client.connect({
-        .peer_ready = [&](const auto& context) {
+        .session_started = [&](const auto& context) {
           auto id = context.id;
           client_peer = id;
           expect(context.identity.has_value());
@@ -660,7 +660,7 @@ int main() {
             },
         }));
     auto listener_connection = listener.connect({
-        .peer_ready = [&](const auto&) {
+        .session_started = [&](const auto&) {
           ++listener_peers;
         },
         .request_received = [&](const auto& context, auto data) {
@@ -680,7 +680,7 @@ int main() {
             },
         }));
     auto admitted_client_connection = admitted_client->connect({
-        .peer_ready = [&](const auto& context) {
+        .session_started = [&](const auto& context) {
           auto id = context.id;
           admitted_client_peer = id;
         },
@@ -707,7 +707,7 @@ int main() {
         .connection_retry_scheduled = [&](const auto&) {
           ++rejected_connection_retries;
         },
-        .peer_ready = [&](const auto& context) {
+        .session_started = [&](const auto& context) {
           auto id = context.id;
           recovered_client_peer = id;
         },
@@ -773,7 +773,7 @@ int main() {
                                         },
                                     }));
       auto client_connection = client.connect({
-          .peer_ready = [&](const auto& context) {
+          .session_started = [&](const auto& context) {
             auto id = context.id;
             client_peer = id;
           },
@@ -844,7 +844,7 @@ int main() {
                                       },
                                   }));
     auto client_connection = client.connect({
-        .peer_ready = [&](const auto& context) {
+        .session_started = [&](const auto& context) {
           auto id = context.id;
           client_peer = id;
         },
@@ -914,13 +914,13 @@ int main() {
                                       },
                                   }));
     auto client_connection = client.connect({
-        .peer_ready = [&](const auto& context) {
+        .session_started = [&](const auto& context) {
           auto id = context.id;
           client_peer = id;
           ready_session = context.session;
           ++connections;
         },
-        .peer_invalidated = [&](const auto& context, const auto&) {
+        .session_ended = [&](const auto& context, const auto&) {
           closed_session = context.session;
           ++closed;
         },
@@ -995,7 +995,7 @@ int main() {
 
   "session-bound submissions reject an old session on a reused peer ID"_test = [&] {
     std::atomic<peer_id> ready_peer{0};
-    std::atomic<session_id> ready_session{0};
+    std::atomic<session_id> ready_session{0}, ended_session{0};
     std::atomic_int messages{0}, requests{0}, completions{0}, stale_completions{0};
     auto data = std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{42});
     listener service(dispatcher);
@@ -1014,9 +1014,13 @@ int main() {
                         .client_parameters = {.endpoint = start_listener(service)},
                     }));
     auto client_subscription = connection.connect({
-        .peer_ready = [&](const auto& context) {
+        .session_started = [&](const auto& context) {
           ready_session = context.session;
           ready_peer = context.id;
+        },
+        .session_ended = [&](const auto& context, const auto& error) {
+          expect(error == make_error_code(errc::connection_interrupted));
+          ended_session = context.session;
         },
     });
     connection.async_start();
@@ -1030,6 +1034,8 @@ int main() {
     expect(wait_for("readiness for the replacement session", [&] {
       return ready_session == new_session;
     })) << fatal;
+    expect(ended_session.load() == old_session);
+    expect(ready_peer.load() == id);
 
     expect(connection.async_send(id, data, old_session) == submission_result::session_mismatch);
     expect(connection.async_request({
@@ -1106,11 +1112,11 @@ int main() {
     std::atomic<session_id> ready_session{0}, closed_session{0}, failed_session{0};
     std::atomic_bool request_failed{false};
     auto connection = client.connect({
-        .peer_ready = [&](const auto& context) {
+        .session_started = [&](const auto& context) {
           ready_session = context.session;
           peer = context.id;
         },
-        .peer_invalidated = [&](const auto& context, const auto&) {
+        .session_ended = [&](const auto& context, const auto&) {
           closed_session = context.session;
         },
     });
@@ -1165,11 +1171,11 @@ int main() {
     std::atomic<peer_id> peer{0};
     std::atomic<session_id> ready_session{0}, closed_session{0};
     auto subscription = connection.connect({
-        .peer_ready = [&](const auto& context) {
+        .session_started = [&](const auto& context) {
           ready_session = context.session;
           peer = context.id;
         },
-        .peer_invalidated = [&](const auto& context, const auto& error) {
+        .session_ended = [&](const auto& context, const auto& error) {
           if (error == make_error_code(errc::connection_invalid)) {
             closed_session = context.session;
           }
@@ -1225,14 +1231,14 @@ int main() {
       impl::transport<listener_options> listener(dispatcher,
                                                  listener_options(listener_congested ? limits : normal));
       auto listener_subscription = listener.connect({
-          .peer_ready = [&](const auto& context) {
+          .session_started = [&](const auto& context) {
             if (server_target == 0) {
               server_target = context.id;
             } else if (server_other == 0) {
               server_other = context.id;
             }
           },
-          .peer_invalidated = [&](const auto& context, const auto& error) {
+          .session_ended = [&](const auto& context, const auto& error) {
             if (listener_congested && context.id == server_target && error == make_error_code(errc::send_queue_full)) {
               ++overflow_errors;
             }
@@ -1256,18 +1262,18 @@ int main() {
       client other(dispatcher, client_options({.common_parameters = normal,
                                                .client_parameters = {.reconnect_interval = 20ms, .endpoint = endpoint}}));
       auto target_subscription = target.connect({
-          .peer_ready = [&](const auto& context) {
+          .session_started = [&](const auto& context) {
             client_peer = context.id;
             ++ready_count;
           },
-          .peer_invalidated = [&](const auto&, const auto& error) {
+          .session_ended = [&](const auto&, const auto& error) {
             if (!listener_congested && error == make_error_code(errc::send_queue_full)) {
               ++overflow_errors;
             }
           },
       });
       auto other_subscription = other.connect({
-          .peer_ready = [&](const auto& context) {
+          .session_started = [&](const auto& context) {
             other_peer = context.id;
             ++other_ready_count;
           },
@@ -1389,11 +1395,11 @@ int main() {
           receiving_replies ? dispatcher : receiver_dispatcher,
           listener_options(receiving_replies ? normal : limited));
       auto listener_subscription = listener.connect({
-          .peer_ready = [&](const auto& context) {
+          .session_started = [&](const auto& context) {
             listener_peer = context.id;
             ++listener_ready;
           },
-          .peer_invalidated = overflow,
+          .session_ended = overflow,
           .message_received = [&](const auto&, const auto&) {
             ++received;
           },
@@ -1413,11 +1419,11 @@ int main() {
               .client_parameters = {.reconnect_interval = 20ms, .endpoint = start_listener(listener)},
           }));
       auto client_subscription = client.connect({
-          .peer_ready = [&](const auto& context) {
+          .session_started = [&](const auto& context) {
             client_peer = context.id;
             ++client_ready;
           },
-          .peer_invalidated = overflow,
+          .session_ended = overflow,
       });
       client.async_start();
       expect(wait_for("both XPC peers before testing receive overflow", [&] {
@@ -1505,7 +1511,7 @@ int main() {
 
       listener listener(dispatcher);
       auto listener_subscription = listener.connect({
-          .peer_ready = [&](const auto& context) {
+          .session_started = [&](const auto& context) {
             listener_peer_id = context.id;
           },
           .request_received = [&](const auto& context, auto data) {
@@ -1529,11 +1535,11 @@ int main() {
                           .client_parameters = {.reconnect_interval = 20ms, .endpoint = start_listener(listener)},
                       }));
       auto client_subscription = client.connect({
-          .peer_ready = [&](const auto& context) {
+          .session_started = [&](const auto& context) {
             id = context.id;
             ++connections;
           },
-          .peer_invalidated = [&](const auto&, const auto& error) {
+          .session_ended = [&](const auto&, const auto& error) {
             expect(error == expected_error);
             ++invalidations;
           },
@@ -1604,10 +1610,10 @@ int main() {
                         .max_pending_send_bytes = 2,
                     }));
     auto listener_subscription = listener.connect({
-        .peer_ready = [&](const auto& context) {
+        .session_started = [&](const auto& context) {
           listener_peer = context.id;
         },
-        .peer_invalidated = [&](const auto&, const auto&) {
+        .session_ended = [&](const auto&, const auto&) {
           ++invalidations;
         },
         .request_received = [&](const auto& context, const auto&) {
@@ -1622,7 +1628,7 @@ int main() {
                                   .client_parameters = {.reconnect_interval = 10s, .endpoint = start_listener(listener)},
                               }));
     auto client_subscription = client.connect({
-        .peer_ready = [&](const auto& context) {
+        .session_started = [&](const auto& context) {
           client_peer = context.id;
         },
         .message_received = [&](const auto&, const auto& data) {
@@ -1688,8 +1694,8 @@ int main() {
                                           .listener_parameters = {},
                                       }));
     auto listener_connection = listener.connect({
-        .peer_invalidated = [&](auto,
-                                const auto&) {
+        .session_ended = [&](auto,
+                             const auto&) {
           ++closed;
         },
         .request_received = [&](const auto& context, auto) {
@@ -1707,7 +1713,7 @@ int main() {
                                       },
                                   }));
     auto client_connection = client.connect({
-        .peer_ready = [&](const auto& context) {
+        .session_started = [&](const auto& context) {
           auto id = context.id;
           client_peer = id;
         },
@@ -1773,7 +1779,7 @@ int main() {
                                       },
                                   }));
     auto client_connection = client.connect({
-        .peer_ready = [&](const auto& context) {
+        .session_started = [&](const auto& context) {
           auto id = context.id;
           client_peer = id;
         },
@@ -1824,7 +1830,7 @@ int main() {
                                           .listener_parameters = {},
                                       }));
     auto listener_connection = listener.connect({
-        .peer_ready = [&](const auto& context) {
+        .session_started = [&](const auto& context) {
           auto id = context.id;
           listener_peer = id;
         },
@@ -1838,7 +1844,7 @@ int main() {
                                       },
                                   }));
     auto client_connection = client.connect({
-        .peer_ready = [&](const auto& context) {
+        .session_started = [&](const auto& context) {
           auto id = context.id;
           client_peer = id;
         },
@@ -1887,7 +1893,7 @@ int main() {
   "discarding a reply does not interrupt the connection"_test = [&] {
     // Discard the first reply token and reply to the next request on the same connection.
     std::atomic<peer_id> client_peer{0};
-    std::atomic<int> requests{0}, interruptions{0}, completed{0};
+    std::atomic<int> requests{0}, session_ends{0}, completed{0};
     std::atomic<bool> discarded{false}, replied{false};
 
     pqrs::osx::xpc::listener listener(dispatcher,
@@ -1914,12 +1920,12 @@ int main() {
                                       },
                                   }));
     auto client_connection = client.connect({
-        .peer_ready = [&](const auto& context) {
+        .session_started = [&](const auto& context) {
           auto id = context.id;
           client_peer = id;
         },
-        .peer_interrupted = [&](auto) {
-          ++interruptions;
+        .session_ended = [&](const auto&, const auto&) {
+          ++session_ends;
         },
     });
 
@@ -1962,13 +1968,12 @@ int main() {
     }));
 
     expect(replied.load());
-    expect(interruptions == 0);
+    expect(session_ends == 0);
   };
 
   "client verifies the signature of native handshake replies"_test = [&] {
     // Require a signature that the listener cannot satisfy when returning the handshake reply.
-    std::atomic<int> admitted{0}, terminations{0}, rejected{0};
-    std::atomic<bool> rejected_identity_absent{false};
+    std::atomic<int> admitted{0}, terminations{0}, session_ends{0};
 
     pqrs::osx::xpc::listener listener(dispatcher,
                                       listener_options({
@@ -1994,14 +1999,11 @@ int main() {
           expect(request.recommended_action == client_recovery_action::recreate_client_after_peer_update);
           ++terminations;
         },
-        .peer_ready = [&](const auto&) {
+        .session_started = [&](const auto&) {
           ++admitted;
         },
-        .peer_invalidated = [&](const auto& context, const auto& error) {
-          if (error == make_error_code(errc::signature_rejected)) {
-            rejected_identity_absent = !context.identity.has_value();
-            ++rejected;
-          }
+        .session_ended = [&](const auto&, const auto&) {
+          ++session_ends;
         },
     });
 
@@ -2009,17 +2011,48 @@ int main() {
     client.async_start();
 
     expect(wait_for("handshake signature rejection", [&] {
-      return terminations != 0 &&
-             rejected != 0;
+      return terminations != 0;
     }));
 
     expect(admitted == 0);
-    expect(rejected_identity_absent.load());
 
     // The short retry interval above would produce more rejections unless signature rejection stops the client.
     std::this_thread::sleep_for(100ms);
     expect(terminations == 1);
-    expect(rejected == 1);
+    expect(session_ends == 0);
+  };
+
+  "listener reports setup failure before a session starts"_test = [&] {
+    std::atomic<int> starts{0}, ends{0}, failures{0};
+    listener service(dispatcher);
+    auto subscription = service.connect({
+        .session_started = [&](const auto&) {
+          ++starts;
+        },
+        .session_ended = [&](const auto&, const auto&) {
+          ++ends;
+        },
+        .peer_setup_failed = [&](const auto& context, const auto& error) {
+          expect(error == make_error_code(errc::invalid_message));
+          expect(!context.identity);
+          ++failures;
+        },
+    });
+
+    auto native_client = connection::create_client(
+        client_options({.client_parameters = {.endpoint = start_listener(service)}}),
+        dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0));
+    expect(native_client.get() != nullptr) << fatal;
+    native_client.set_event_handler(^(xpc_object_t){});
+    native_client.resume();
+    expect(native_client.send_message(dictionary{}));
+
+    expect(wait_for("the pre-handshake peer failure", [&] {
+      return failures != 0;
+    }));
+    expect(failures == 1);
+    expect(starts == 0);
+    expect(ends == 0);
   };
 
   "signature requirement rejects a peer before application messages"_test = [&] {
@@ -2035,7 +2068,7 @@ int main() {
             .listener_parameters = {},
         }));
     auto listener_connection = listener.connect({
-        .peer_ready = [&](const auto&) {
+        .session_started = [&](const auto&) {
           ++admitted;
         },
         .request_received = [&](const auto& context, auto) {
@@ -2280,7 +2313,7 @@ int main() {
                           request.recommended_action == client_recovery_action::recreate_client;
           ++failures;
         },
-        .peer_ready = [&](const auto& context) {
+        .session_started = [&](const auto& context) {
           auto id = context.id;
           client_peer = id;
         },
@@ -2384,7 +2417,7 @@ int main() {
                           request.recommended_action == client_recovery_action::recreate_client;
           ++failures;
         },
-        .peer_ready = [&](const auto& context) {
+        .session_started = [&](const auto& context) {
           auto id = context.id;
           client_peer = id;
         },
