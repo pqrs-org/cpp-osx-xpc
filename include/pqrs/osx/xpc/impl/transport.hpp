@@ -93,7 +93,7 @@ struct transport_handlers<client_options> final {
 };
 
 template <typename Options>
-class transport : public pqrs::dispatcher::extra::dispatcher_client {
+class transport : public pqrs::dispatcher::dispatcher_client {
   friend class transport_test_access;
 
   // The transport queue owns shutdown. The dispatcher can claim failure
@@ -107,7 +107,7 @@ class transport : public pqrs::dispatcher::extra::dispatcher_client {
     failed,
   };
 
-  pqrs::dispatcher::extra::dispatcher_client_constructor_exception_guard constructor_guard_{*this};
+  pqrs::dispatcher::dispatcher_client_constructor_exception_guard constructor_guard_{*this};
 
 public:
   using handlers = transport_handlers<Options>;

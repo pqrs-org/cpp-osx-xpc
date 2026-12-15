@@ -18,6 +18,20 @@
 using namespace std::chrono_literals;
 using namespace pqrs::osx::xpc;
 
+
+// Test tasks own their dispatcher registration through the public client API.
+class test_dispatcher_client final : public pqrs::dispatcher::dispatcher_client {
+public:
+  explicit test_dispatcher_client(std::weak_ptr<pqrs::dispatcher::dispatcher> dispatcher)
+      : dispatcher_client(std::move(dispatcher)) {
+  }
+  using dispatcher_client::detach_from_dispatcher;
+
+  ~test_dispatcher_client() override {
+    detach_from_dispatcher();
+  }
+};
+
 namespace pqrs::osx::xpc::impl {
 class transport_test_access final {
 public:
@@ -1495,7 +1509,7 @@ int main() {
 
       const auto previous_client = client_peer.load();
       const auto previous_listener = listener_peer.load();
-      pqrs::dispatcher::extra::dispatcher_client blocker(receiver_dispatcher);
+      test_dispatcher_client blocker(receiver_dispatcher);
       auto blocked = std::make_shared<std::promise<void>>();
       std::promise<void> release;
       auto released = std::make_shared<std::future<void>>(release.get_future());
