@@ -37,6 +37,12 @@ namespace pqrs::osx::xpc::impl {
 class transport_test_access final {
 public:
   template <typename Options>
+  static transport<Options> make(std::weak_ptr<pqrs::dispatcher::dispatcher> dispatcher,
+                                 const Options& options) {
+    return transport<Options>(std::move(dispatcher), options);
+  }
+
+  template <typename Options>
   static void enqueue(transport<Options>& value, dispatch_block_t block) {
     dispatch_async(value.queue_, block);
   }
@@ -124,6 +130,12 @@ static_assert(!std::is_constructible_v<listener,
                                        std::weak_ptr<pqrs::dispatcher::dispatcher>,
                                        listener_options>);
 static_assert(!std::is_constructible_v<client,
+                                       std::weak_ptr<pqrs::dispatcher::dispatcher>,
+                                       client_options>);
+static_assert(!std::is_constructible_v<impl::transport<listener_options>,
+                                       std::weak_ptr<pqrs::dispatcher::dispatcher>,
+                                       listener_options>);
+static_assert(!std::is_constructible_v<impl::transport<client_options>,
                                        std::weak_ptr<pqrs::dispatcher::dispatcher>,
                                        client_options>);
 
@@ -1038,7 +1050,7 @@ int main() {
           expect(service->async_reply(context.reply, data) == submission_result::accepted);
         },
     });
-    impl::transport<client_options> connection(
+    auto connection = impl::transport_test_access::make<client_options>(
         dispatcher, client_options({
                         .common_parameters = {},
                         .client_parameters = {.endpoint = start_listener(service)},
@@ -1159,7 +1171,7 @@ int main() {
 
   "accepted request retains the ended session when cancelled before sending"_test = [&] {
     auto service = make_transport<pqrs::osx::xpc::listener>(dispatcher);
-    impl::transport<client_options> client(
+    auto client = impl::transport_test_access::make<client_options>(
         dispatcher, client_options({
                         .common_parameters = {},
                         .client_parameters = {.endpoint = start_listener(service)},
@@ -1219,7 +1231,7 @@ int main() {
           request_received.set_value(context.reply);
         },
     });
-    impl::transport<client_options> connection(
+    auto connection = impl::transport_test_access::make<client_options>(
         dispatcher, client_options({
                         .common_parameters = {},
                         .client_parameters = {.endpoint = start_listener(service)},
@@ -1284,8 +1296,9 @@ int main() {
       std::atomic_size_t recovered_messages = 0;
       std::atomic_size_t unrelated_messages = 0;
 
-      impl::transport<listener_options> listener(dispatcher,
-                                                 listener_options(listener_congested ? limits : normal));
+      auto listener = impl::transport_test_access::make<listener_options>(
+          dispatcher,
+          listener_options(listener_congested ? limits : normal));
       auto listener_subscription = listener.connect({
           .session_started = [&](const auto& context) {
             if (server_target == 0) {
@@ -1310,7 +1323,7 @@ int main() {
       });
 
       const auto endpoint = start_listener(listener);
-      impl::transport<client_options> target(
+      auto target = impl::transport_test_access::make<client_options>(
           dispatcher, client_options({
                           .common_parameters = listener_congested ? normal : limits,
                           .client_parameters = {.reconnect_interval = 20ms, .endpoint = endpoint},
@@ -1447,7 +1460,7 @@ int main() {
         }
       };
 
-      impl::transport<listener_options> listener(
+      auto listener = impl::transport_test_access::make<listener_options>(
           receiving_replies ? dispatcher : receiver_dispatcher,
           listener_options(receiving_replies ? normal : limited));
       auto listener_subscription = listener.connect({
@@ -1468,7 +1481,7 @@ int main() {
             }
           },
       });
-      impl::transport<client_options> client(
+      auto client = impl::transport_test_access::make<client_options>(
           receiving_replies ? receiver_dispatcher : dispatcher,
           client_options({
               .common_parameters = receiving_replies ? limited : normal,
@@ -1581,7 +1594,7 @@ int main() {
             }
           },
       });
-      impl::transport<client_options> client(
+      auto client = impl::transport_test_access::make<client_options>(
           dispatcher, client_options({
                           .common_parameters = {
                               .request_timeout = timeout,
@@ -1660,7 +1673,7 @@ int main() {
     std::atomic<bool> received_after_congestion{false};
     std::promise<reply_token> saved_token;
 
-    impl::transport<listener_options> listener(
+    auto listener = impl::transport_test_access::make<listener_options>(
         dispatcher, listener_options(common_options::parameters{
                         .max_pending_send_count = 1,
                         .max_pending_send_bytes = 2,
@@ -2191,9 +2204,10 @@ int main() {
     std::promise<bool> stopped;
     std::atomic_bool request_completed{false};
     auto service = make_transport<pqrs::osx::xpc::listener>(dispatcher);
-    impl::transport<client_options> connection(dispatcher, client_options({
-                                                               .client_parameters = {.endpoint = start_listener(service)},
-                                                           }));
+    auto connection = impl::transport_test_access::make<client_options>(
+        dispatcher, client_options({
+                        .client_parameters = {.endpoint = start_listener(service)},
+                    }));
     auto subscription = connection.connect({
         .session_started = [&](const auto& context) {
           ready.set_value(context.id);
@@ -2242,7 +2256,7 @@ int main() {
 
     std::promise<bool> stopped, stopped_again;
     std::size_t recoveries = 0;
-    impl::transport<listener_options> service(dispatcher, listener_options{});
+    auto service = impl::transport_test_access::make<listener_options>(dispatcher, listener_options{});
     auto subscription = service.connect({
         .listener_recovery_required = [&](const auto& request) {
           expect(request.error == make_error_code(errc::unexpected_exception));

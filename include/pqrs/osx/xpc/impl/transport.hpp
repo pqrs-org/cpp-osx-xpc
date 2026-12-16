@@ -19,7 +19,6 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
-#include <cstdlib>
 #include <dispatch/dispatch.h>
 #include <exception>
 #include <expected>
@@ -33,6 +32,11 @@
 #include <type_traits>
 #include <utility>
 #include <xpc/xpc.h>
+
+namespace pqrs::osx::xpc {
+class client;
+class listener;
+}
 
 namespace pqrs::osx::xpc::impl {
 
@@ -94,6 +98,8 @@ struct transport_handlers<client_options> final {
 
 template <typename Options>
 class transport : public pqrs::dispatcher::dispatcher_client {
+  friend class ::pqrs::osx::xpc::client;
+  friend class ::pqrs::osx::xpc::listener;
   friend class transport_test_access;
 
   // The transport queue owns shutdown. The dispatcher can claim failure
@@ -134,6 +140,7 @@ public:
     return subscribe(pqrs::make_weak(notifications_), std::move(callbacks));
   }
 
+private:
   transport(std::weak_ptr<pqrs::dispatcher::dispatcher> dispatcher,
             const Options& options)
       : dispatcher_client(dispatcher),
@@ -144,10 +151,6 @@ public:
                                  client_options>);
 
     constructor_guard_.initialize([&] {
-      if (!options_.validate()) {
-        std::abort(); // Direct construction requires valid options; use make for checked construction.
-      }
-
       queue_ = dispatch_queue_create("org.pqrs.xpc.transport",
                                      DISPATCH_QUEUE_SERIAL);
     });
@@ -155,6 +158,7 @@ public:
 
   transport(const transport&) = delete;
 
+public:
   ~transport() override {
     detach_from_dispatcher();
 
