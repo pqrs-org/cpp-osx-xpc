@@ -40,18 +40,19 @@ int main() {
 
     // nullopt allows unsigned peers for this local demonstration.
     // Production applications should supply their own signing requirement.
-    auto listener = pqrs::osx::xpc::listener::make(dispatcher,
+    auto listener_result = pqrs::osx::xpc::listener::make(dispatcher,
                                                    listener_options({
                                                        .common_parameters = {
                                                            .signing_requirement = std::nullopt,
                                                        },
                                                        .listener_parameters = {},
                                                    }));
-    if (!listener) {
+    if (!listener_result) {
       std::cerr << "Invalid listener options\n";
       dispatcher->terminate();
       return 1;
     }
+    auto listener = std::move(*listener_result);
     auto listener_connection = listener->connect({
         .listener_started = [&] {
           finish_listener(true);
@@ -78,7 +79,7 @@ int main() {
       return 1;
     }
 
-    auto client = pqrs::osx::xpc::client::make(dispatcher,
+    auto client_result = pqrs::osx::xpc::client::make(dispatcher,
                                                client_options({
                                                    .common_parameters = {
                                                        .signing_requirement = std::nullopt,
@@ -87,13 +88,14 @@ int main() {
                                                        .endpoint = listener->copy_endpoint(),
                                                    },
                                                }));
-    if (!client) {
+    if (!client_result) {
       std::cerr << "Invalid client options\n";
       listener_connection.reset();
       listener.reset();
       dispatcher->terminate();
       return 1;
     }
+    auto client = std::move(*client_result);
     auto client_connection = client->connect({
         .client_recovery_required = [&](const auto& request) {
           std::cerr << "Client recovery required: " << request.error.message() << '\n';
