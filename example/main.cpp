@@ -41,12 +41,12 @@ int main() {
     // nullopt allows unsigned peers for this local demonstration.
     // Production applications should supply their own signing requirement.
     auto listener_result = pqrs::osx::xpc::listener::make(dispatcher,
-                                                   listener_options({
-                                                       .common_parameters = {
-                                                           .signing_requirement = std::nullopt,
-                                                       },
-                                                       .listener_parameters = {},
-                                                   }));
+                                                          listener_options({
+                                                              .common_parameters = {
+                                                                  .signing_requirement = std::nullopt,
+                                                              },
+                                                              .listener_parameters = {},
+                                                          }));
     if (!listener_result) {
       std::cerr << "Invalid listener options\n";
       dispatcher->terminate();
@@ -80,14 +80,14 @@ int main() {
     }
 
     auto client_result = pqrs::osx::xpc::client::make(dispatcher,
-                                               client_options({
-                                                   .common_parameters = {
-                                                       .signing_requirement = std::nullopt,
-                                                   },
-                                                   .client_parameters = {
-                                                       .endpoint = listener->copy_endpoint(),
-                                                   },
-                                               }));
+                                                      client_options({
+                                                          .common_parameters = {
+                                                              .signing_requirement = std::nullopt,
+                                                          },
+                                                          .client_parameters = {
+                                                              .endpoint = listener->copy_endpoint(),
+                                                          },
+                                                      }));
     if (!client_result) {
       std::cerr << "Invalid client options\n";
       listener_connection.reset();

@@ -12,9 +12,9 @@
 #include <string_view>
 #include <thread>
 #include <type_traits>
-#include <utility>
 #include <unistd.h>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 using namespace std::chrono_literals;
@@ -579,10 +579,10 @@ int main() {
     std::atomic<int> observed_peers{0}, removed_callbacks{0};
 
     auto listener = make_transport<pqrs::osx::xpc::listener>(dispatcher,
-                                                   listener_options({
-                                                       .common_parameters = {},
-                                                       .listener_parameters = {},
-                                                   }));
+                                                             listener_options({
+                                                                 .common_parameters = {},
+                                                                 .listener_parameters = {},
+                                                             }));
     expect(!listener->connect({}).connected());
     auto removed_connection = listener->connect({
         .session_started = [&](const auto&) {
@@ -624,12 +624,12 @@ int main() {
     });
 
     auto client = make_transport<pqrs::osx::xpc::client>(dispatcher,
-                                               client_options({
-                                                   .common_parameters = {},
-                                                   .client_parameters = {
-                                                       .endpoint = start_listener(listener),
-                                                   },
-                                               }));
+                                                         client_options({
+                                                             .common_parameters = {},
+                                                             .client_parameters = {
+                                                                 .endpoint = start_listener(listener),
+                                                             },
+                                                         }));
     auto client_connection = client->connect({
         .session_started = [&](const auto& context) {
           auto id = context.id;
@@ -794,7 +794,7 @@ int main() {
       std::atomic<bool> boundary_reply{false};
 
       auto listener = make_transport<pqrs::osx::xpc::listener>(dispatcher,
-                                                     listener_options(parameters));
+                                                               listener_options(parameters));
       auto listener_request_connection = listener->connect({
           .request_received = [&](const auto& context,
                                   auto data) {
@@ -808,12 +808,12 @@ int main() {
       });
 
       auto client = make_transport<pqrs::osx::xpc::client>(dispatcher,
-                                                 client_options({
-                                                     .common_parameters = parameters,
-                                                     .client_parameters = {
-                                                         .endpoint = start_listener(listener),
-                                                     },
-                                                 }));
+                                                           client_options({
+                                                               .common_parameters = parameters,
+                                                               .client_parameters = {
+                                                                   .endpoint = start_listener(listener),
+                                                               },
+                                                           }));
       auto client_connection = client->connect({
           .session_started = [&](const auto& context) {
             auto id = context.id;
@@ -864,9 +864,9 @@ int main() {
     std::atomic<bool> completed{false}, matches{false};
 
     auto listener = make_transport<pqrs::osx::xpc::listener>(dispatcher,
-                                                   listener_options({
-                                                       .max_message_size = limit,
-                                                   }));
+                                                             listener_options({
+                                                                 .max_message_size = limit,
+                                                             }));
     auto listener_request_connection = listener->connect({
         .request_received = [&](const auto& context,
                                 auto data) {
@@ -877,14 +877,14 @@ int main() {
     });
 
     auto client = make_transport<pqrs::osx::xpc::client>(dispatcher,
-                                               client_options({
-                                                   .common_parameters = {
-                                                       .max_message_size = limit,
-                                                   },
-                                                   .client_parameters = {
-                                                       .endpoint = start_listener(listener),
-                                                   },
-                                               }));
+                                                         client_options({
+                                                             .common_parameters = {
+                                                                 .max_message_size = limit,
+                                                             },
+                                                             .client_parameters = {
+                                                                 .endpoint = start_listener(listener),
+                                                             },
+                                                         }));
     auto client_connection = client->connect({
         .session_started = [&](const auto& context) {
           auto id = context.id;
@@ -927,10 +927,10 @@ int main() {
     std::vector<reply_token> unanswered;
 
     auto listener = make_transport<pqrs::osx::xpc::listener>(dispatcher,
-                                                   listener_options({
-                                                       .common_parameters = {},
-                                                       .listener_parameters = {},
-                                                   }));
+                                                             listener_options({
+                                                                 .common_parameters = {},
+                                                                 .listener_parameters = {},
+                                                             }));
     auto listener_request_connection = listener->connect({
         .request_received = [&](const auto& context,
                                 auto) {
@@ -945,16 +945,16 @@ int main() {
     });
 
     auto client = make_transport<pqrs::osx::xpc::client>(dispatcher,
-                                               client_options({
-                                                   .common_parameters = {
-                                                       .request_timeout = 100ms,
-                                                       .tick_interval = 20ms,
-                                                   },
-                                                   .client_parameters = {
-                                                       .reconnect_interval = 10ms,
-                                                       .endpoint = start_listener(listener),
-                                                   },
-                                               }));
+                                                         client_options({
+                                                             .common_parameters = {
+                                                                 .request_timeout = 100ms,
+                                                                 .tick_interval = 20ms,
+                                                             },
+                                                             .client_parameters = {
+                                                                 .reconnect_interval = 10ms,
+                                                                 .endpoint = start_listener(listener),
+                                                             },
+                                                         }));
     auto client_connection = client->connect({
         .session_started = [&](const auto& context) {
           auto id = context.id;
@@ -1329,7 +1329,7 @@ int main() {
                           .client_parameters = {.reconnect_interval = 20ms, .endpoint = endpoint},
                       }));
       auto other = make_transport<pqrs::osx::xpc::client>(dispatcher, client_options({.common_parameters = normal,
-                                                                            .client_parameters = {.reconnect_interval = 20ms, .endpoint = endpoint}}));
+                                                                                      .client_parameters = {.reconnect_interval = 20ms, .endpoint = endpoint}}));
       auto target_subscription = target.connect({
           .session_started = [&](const auto& context) {
             client_peer = context.id;
@@ -1694,8 +1694,8 @@ int main() {
     });
 
     auto client = make_transport<pqrs::osx::xpc::client>(dispatcher, client_options({
-                                                               .client_parameters = {.reconnect_interval = 10s, .endpoint = start_listener(listener)},
-                                                           }));
+                                                                         .client_parameters = {.reconnect_interval = 10s, .endpoint = start_listener(listener)},
+                                                                     }));
     auto client_subscription = client->connect({
         .session_started = [&](const auto& context) {
           client_peer = context.id;
@@ -1756,12 +1756,12 @@ int main() {
     std::atomic<bool> aborted{false};
 
     auto listener = make_transport<pqrs::osx::xpc::listener>(dispatcher,
-                                                   listener_options({
-                                                       .common_parameters = {
-                                                           .max_message_size = 4,
-                                                       },
-                                                       .listener_parameters = {},
-                                                   }));
+                                                             listener_options({
+                                                                 .common_parameters = {
+                                                                     .max_message_size = 4,
+                                                                 },
+                                                                 .listener_parameters = {},
+                                                             }));
     auto listener_connection = listener->connect({
         .session_ended = [&](auto,
                              const auto&) {
@@ -1773,14 +1773,14 @@ int main() {
     });
 
     auto client = make_transport<pqrs::osx::xpc::client>(dispatcher,
-                                               client_options({
-                                                   .common_parameters = {
-                                                       .max_message_size = 8,
-                                                   },
-                                                   .client_parameters = {
-                                                       .endpoint = start_listener(listener),
-                                                   },
-                                               }));
+                                                         client_options({
+                                                             .common_parameters = {
+                                                                 .max_message_size = 8,
+                                                             },
+                                                             .client_parameters = {
+                                                                 .endpoint = start_listener(listener),
+                                                             },
+                                                         }));
     auto client_connection = client->connect({
         .session_started = [&](const auto& context) {
           auto id = context.id;
@@ -1820,10 +1820,10 @@ int main() {
     std::vector<reply_token> replies;
 
     auto listener = make_transport<pqrs::osx::xpc::listener>(dispatcher,
-                                                   listener_options({
-                                                       .common_parameters = {},
-                                                       .listener_parameters = {},
-                                                   }));
+                                                             listener_options({
+                                                                 .common_parameters = {},
+                                                                 .listener_parameters = {},
+                                                             }));
     auto listener_request_connection = listener->connect({
         .request_received = [&](const auto& context,
                                 auto) {
@@ -1841,12 +1841,12 @@ int main() {
     });
 
     auto client = make_transport<pqrs::osx::xpc::client>(dispatcher,
-                                               client_options({
-                                                   .common_parameters = {},
-                                                   .client_parameters = {
-                                                       .endpoint = start_listener(listener),
-                                                   },
-                                               }));
+                                                         client_options({
+                                                             .common_parameters = {},
+                                                             .client_parameters = {
+                                                                 .endpoint = start_listener(listener),
+                                                             },
+                                                         }));
     auto client_connection = client->connect({
         .session_started = [&](const auto& context) {
           auto id = context.id;
@@ -1894,10 +1894,10 @@ int main() {
     std::atomic<bool> completed{false}, matches{false};
 
     auto listener = make_transport<pqrs::osx::xpc::listener>(dispatcher,
-                                                   listener_options({
-                                                       .common_parameters = {},
-                                                       .listener_parameters = {},
-                                                   }));
+                                                             listener_options({
+                                                                 .common_parameters = {},
+                                                                 .listener_parameters = {},
+                                                             }));
     auto listener_connection = listener->connect({
         .session_started = [&](const auto& context) {
           auto id = context.id;
@@ -1906,12 +1906,12 @@ int main() {
     });
 
     auto client = make_transport<pqrs::osx::xpc::client>(dispatcher,
-                                               client_options({
-                                                   .common_parameters = {},
-                                                   .client_parameters = {
-                                                       .endpoint = start_listener(listener),
-                                                   },
-                                               }));
+                                                         client_options({
+                                                             .common_parameters = {},
+                                                             .client_parameters = {
+                                                                 .endpoint = start_listener(listener),
+                                                             },
+                                                         }));
     auto client_connection = client->connect({
         .session_started = [&](const auto& context) {
           auto id = context.id;
@@ -1966,10 +1966,10 @@ int main() {
     std::atomic<bool> discarded{false}, replied{false};
 
     auto listener = make_transport<pqrs::osx::xpc::listener>(dispatcher,
-                                                   listener_options({
-                                                       .common_parameters = {},
-                                                       .listener_parameters = {},
-                                                   }));
+                                                             listener_options({
+                                                                 .common_parameters = {},
+                                                                 .listener_parameters = {},
+                                                             }));
     auto listener_request_connection = listener->connect({
         .request_received = [&](const auto& context,
                                 auto) {
@@ -1982,12 +1982,12 @@ int main() {
     });
 
     auto client = make_transport<pqrs::osx::xpc::client>(dispatcher,
-                                               client_options({
-                                                   .common_parameters = {},
-                                                   .client_parameters = {
-                                                       .endpoint = start_listener(listener),
-                                                   },
-                                               }));
+                                                         client_options({
+                                                             .common_parameters = {},
+                                                             .client_parameters = {
+                                                                 .endpoint = start_listener(listener),
+                                                             },
+                                                         }));
     auto client_connection = client->connect({
         .session_started = [&](const auto& context) {
           auto id = context.id;
@@ -2045,10 +2045,10 @@ int main() {
     std::atomic<int> admitted{0}, terminations{0}, session_ends{0};
 
     auto listener = make_transport<pqrs::osx::xpc::listener>(dispatcher,
-                                                   listener_options({
-                                                       .common_parameters = {},
-                                                       .listener_parameters = {},
-                                                   }));
+                                                             listener_options({
+                                                                 .common_parameters = {},
+                                                                 .listener_parameters = {},
+                                                             }));
 
     auto client = make_transport<pqrs::osx::xpc::client>(
         dispatcher,
@@ -2382,15 +2382,15 @@ int main() {
     });
 
     auto client = make_transport<pqrs::osx::xpc::client>(dispatcher,
-                                               client_options({
-                                                   .common_parameters = {
-                                                       .request_timeout = 100ms,
-                                                       .tick_interval = 20ms,
-                                                   },
-                                                   .client_parameters = {
-                                                       .endpoint = start_listener(listener),
-                                                   },
-                                               }));
+                                                         client_options({
+                                                             .common_parameters = {
+                                                                 .request_timeout = 100ms,
+                                                                 .tick_interval = 20ms,
+                                                             },
+                                                             .client_parameters = {
+                                                                 .endpoint = start_listener(listener),
+                                                             },
+                                                         }));
     auto client_connection = client->connect({
         .connection_retry_scheduled = [&](const auto&) {
           ++connection_failures;
@@ -2414,12 +2414,12 @@ int main() {
     std::atomic<int> bound{0}, failed{0};
 
     auto listener = make_transport<pqrs::osx::xpc::listener>(dispatcher,
-                                                   listener_options({
-                                                       .common_parameters = {
-                                                           .signing_requirement = "not a valid requirement ???",
-                                                       },
-                                                       .listener_parameters = {},
-                                                   }));
+                                                             listener_options({
+                                                                 .common_parameters = {
+                                                                     .signing_requirement = "not a valid requirement ???",
+                                                                 },
+                                                                 .listener_parameters = {},
+                                                             }));
     auto listener_connection = listener->connect({
         .listener_started = [&] {
           ++bound;
@@ -2520,16 +2520,16 @@ int main() {
     std::atomic<bool> delivered_before_recovery{false}, correct_error{false}, on_dispatcher{false}, restarted{false};
 
     auto parent = make_transport<pqrs::osx::xpc::listener>(dispatcher,
-                                                 listener_options({
-                                                     .common_parameters = {},
-                                                     .listener_parameters = {},
-                                                 }));
+                                                           listener_options({
+                                                               .common_parameters = {},
+                                                               .listener_parameters = {},
+                                                           }));
 
     auto listener = make_transport<pqrs::osx::xpc::listener>(dispatcher,
-                                                   listener_options({
-                                                       .common_parameters = {},
-                                                       .listener_parameters = {},
-                                                   }));
+                                                             listener_options({
+                                                                 .common_parameters = {},
+                                                                 .listener_parameters = {},
+                                                             }));
     auto throwing_recovery_connection = listener->connect({
         .listener_recovery_required = [&](const auto&) {
           ++failing_recovery_observers;
@@ -2550,10 +2550,10 @@ int main() {
           parent->enqueue_to_dispatcher([&] {
             listener_connection.reset();
             listener = make_transport<pqrs::osx::xpc::listener>(dispatcher,
-                                                      listener_options({
-                                                          .common_parameters = {},
-                                                          .listener_parameters = {},
-                                                      }));
+                                                                listener_options({
+                                                                    .common_parameters = {},
+                                                                    .listener_parameters = {},
+                                                                }));
             listener_connection = listener->connect({
                 .listener_started = [&] {
                   restarted = true;
@@ -2592,10 +2592,10 @@ int main() {
     std::atomic<bool> correct_error{false};
 
     auto listener = make_transport<pqrs::osx::xpc::listener>(dispatcher,
-                                                   listener_options({
-                                                       .common_parameters = {},
-                                                       .listener_parameters = {},
-                                                   }));
+                                                             listener_options({
+                                                                 .common_parameters = {},
+                                                                 .listener_parameters = {},
+                                                             }));
     auto listener_request_connection = listener->connect({
         .request_received = [&](const auto& context,
                                 auto data) {
@@ -2606,12 +2606,12 @@ int main() {
     });
 
     auto client = make_transport<pqrs::osx::xpc::client>(dispatcher,
-                                               client_options({
-                                                   .common_parameters = {},
-                                                   .client_parameters = {
-                                                       .endpoint = start_listener(listener),
-                                                   },
-                                               }));
+                                                         client_options({
+                                                             .common_parameters = {},
+                                                             .client_parameters = {
+                                                                 .endpoint = start_listener(listener),
+                                                             },
+                                                         }));
     auto client_connection = client->connect({
         .client_recovery_required = [&](const client_recovery_request& request) {
           correct_error = request.error == make_error_code(errc::unexpected_exception) &&
@@ -2693,12 +2693,12 @@ int main() {
     std::atomic<bool> generic_error{false}, on_dispatcher{false};
 
     auto listener = make_transport<pqrs::osx::xpc::listener>(dispatcher,
-                                                   listener_options({
-                                                       .common_parameters = {
-                                                           .tick_interval = 20ms,
-                                                       },
-                                                       .listener_parameters = {},
-                                                   }));
+                                                             listener_options({
+                                                                 .common_parameters = {
+                                                                     .tick_interval = 20ms,
+                                                                 },
+                                                                 .listener_parameters = {},
+                                                             }));
     auto listener_request_connection = listener->connect({
         .request_received = [&](const auto& context,
                                 auto) {
@@ -2707,14 +2707,14 @@ int main() {
     });
 
     auto client = make_transport<pqrs::osx::xpc::client>(dispatcher,
-                                               client_options({
-                                                   .common_parameters = {
-                                                       .tick_interval = 20ms,
-                                                   },
-                                                   .client_parameters = {
-                                                       .endpoint = start_listener(listener),
-                                                   },
-                                               }));
+                                                         client_options({
+                                                             .common_parameters = {
+                                                                 .tick_interval = 20ms,
+                                                             },
+                                                             .client_parameters = {
+                                                                 .endpoint = start_listener(listener),
+                                                             },
+                                                         }));
     auto client_connection = client->connect({
         .client_recovery_required = [&](const client_recovery_request& request) {
           on_dispatcher = client->dispatcher_thread();
@@ -2764,23 +2764,23 @@ int main() {
   "shutdown while connection is starting"_test = [&] {
     // Keep a listener alive while repeatedly destroying clients immediately after starting them.
     auto listener = make_transport<pqrs::osx::xpc::listener>(dispatcher,
-                                                   listener_options({
-                                                       .common_parameters = {
-                                                           .tick_interval = 20ms,
-                                                       },
-                                                       .listener_parameters = {},
-                                                   }));
+                                                             listener_options({
+                                                                 .common_parameters = {
+                                                                     .tick_interval = 20ms,
+                                                                 },
+                                                                 .listener_parameters = {},
+                                                             }));
     auto endpoint = start_listener(listener);
     for (int i = 0; i < 20; ++i) {
       auto client = make_transport<pqrs::osx::xpc::client>(dispatcher,
-                                                 client_options({
-                                                     .common_parameters = {
-                                                         .tick_interval = 20ms,
-                                                     },
-                                                     .client_parameters = {
-                                                         .endpoint = endpoint,
-                                                     },
-                                                 }));
+                                                           client_options({
+                                                               .common_parameters = {
+                                                                   .tick_interval = 20ms,
+                                                               },
+                                                               .client_parameters = {
+                                                                   .endpoint = endpoint,
+                                                               },
+                                                           }));
       client->async_start();
     }
 

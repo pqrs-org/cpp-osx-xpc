@@ -36,7 +36,7 @@
 namespace pqrs::osx::xpc {
 class client;
 class listener;
-}
+} // namespace pqrs::osx::xpc
 
 namespace pqrs::osx::xpc::impl {
 
