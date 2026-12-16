@@ -40,14 +40,19 @@ int main() {
 
     // nullopt allows unsigned peers for this local demonstration.
     // Production applications should supply their own signing requirement.
-    pqrs::osx::xpc::listener listener(dispatcher,
-                                      listener_options({
-                                          .common_parameters = {
-                                              .signing_requirement = std::nullopt,
-                                          },
-                                          .listener_parameters = {},
-                                      }));
-    auto listener_connection = listener.connect({
+    auto listener = pqrs::osx::xpc::listener::make(dispatcher,
+                                                   listener_options({
+                                                       .common_parameters = {
+                                                           .signing_requirement = std::nullopt,
+                                                       },
+                                                       .listener_parameters = {},
+                                                   }));
+    if (!listener) {
+      std::cerr << "Invalid listener options\n";
+      dispatcher->terminate();
+      return 1;
+    }
+    auto listener_connection = listener->connect({
         .listener_started = [&] {
           finish_listener(true);
         },
@@ -60,29 +65,36 @@ int main() {
         },
         .request_received = [&](const auto& context, auto data) {
           auto reply = context.reply;
-          if (listener.async_reply(reply, data) != submission_result::accepted) {
+          if (listener->async_reply(reply, data) != submission_result::accepted) {
             std::cerr << "Reply submission rejected\n";
             finish(1);
           }
         },
     });
-    listener.async_start();
+    listener->async_start();
     if (listener_future.wait_for(5s) != std::future_status::ready ||
         !listener_future.get()) {
       std::cerr << "Listener did not start\n";
       return 1;
     }
 
-    pqrs::osx::xpc::client client(dispatcher,
-                                  client_options({
-                                      .common_parameters = {
-                                          .signing_requirement = std::nullopt,
-                                      },
-                                      .client_parameters = {
-                                          .endpoint = listener.copy_endpoint(),
-                                      },
-                                  }));
-    auto client_connection = client.connect({
+    auto client = pqrs::osx::xpc::client::make(dispatcher,
+                                               client_options({
+                                                   .common_parameters = {
+                                                       .signing_requirement = std::nullopt,
+                                                   },
+                                                   .client_parameters = {
+                                                       .endpoint = listener->copy_endpoint(),
+                                                   },
+                                               }));
+    if (!client) {
+      std::cerr << "Invalid client options\n";
+      listener_connection.reset();
+      listener.reset();
+      dispatcher->terminate();
+      return 1;
+    }
+    auto client_connection = client->connect({
         .client_recovery_required = [&](const auto& request) {
           std::cerr << "Client recovery required: " << request.error.message() << '\n';
           finish(1);
@@ -96,23 +108,23 @@ int main() {
           const std::string message = "Hello from cpp-osx-xpc!";
           auto data = std::make_shared<const std::vector<uint8_t>>(message.begin(),
                                                                    message.end());
-          auto submission = client.async_request({
-                                                     .id = id,
-                                                     .data = data,
-                                                     .completion = [&, message](auto reply) {
-                                                       if (!reply) {
-                                                         std::cerr << "Request failed: " << reply.error().message() << '\n';
-                                                         finish(1);
-                                                       } else if (std::string((*reply)->begin(), (*reply)->end()) != message) {
-                                                         std::cerr << "Unexpected echo reply\n";
-                                                         finish(1);
-                                                       } else {
-                                                         std::cout << "Echo reply: " << message << '\n';
-                                                         finish(0);
-                                                       }
-                                                     },
-                                                 },
-                                                 context.session);
+          auto submission = client->async_request({
+                                                      .id = id,
+                                                      .data = data,
+                                                      .completion = [&, message](auto reply) {
+                                                        if (!reply) {
+                                                          std::cerr << "Request failed: " << reply.error().message() << '\n';
+                                                          finish(1);
+                                                        } else if (std::string((*reply)->begin(), (*reply)->end()) != message) {
+                                                          std::cerr << "Unexpected echo reply\n";
+                                                          finish(1);
+                                                        } else {
+                                                          std::cout << "Echo reply: " << message << '\n';
+                                                          finish(0);
+                                                        }
+                                                      },
+                                                  },
+                                                  context.session);
           if (submission == submission_result::retryable ||
               submission == submission_result::session_mismatch) {
             // session_started submits a new request when a replacement session is ready.
@@ -123,7 +135,7 @@ int main() {
           }
         },
     });
-    client.async_start();
+    client->async_start();
 
     if (result_future.wait_for(10s) != std::future_status::ready) {
       std::cerr << "Timed out waiting for an echo reply\n";

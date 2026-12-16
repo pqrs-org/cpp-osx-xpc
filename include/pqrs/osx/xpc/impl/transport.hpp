@@ -19,6 +19,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <dispatch/dispatch.h>
 #include <exception>
 #include <expected>
@@ -29,7 +30,6 @@
 #include <pqrs/dispatcher.hpp>
 #include <pqrs/gsl.hpp>
 #include <pqrs/signal_slot.hpp>
-#include <stdexcept>
 #include <type_traits>
 #include <utility>
 #include <xpc/xpc.h>
@@ -145,7 +145,7 @@ public:
 
     constructor_guard_.initialize([&] {
       if (!options_.validate()) {
-        throw std::invalid_argument("invalid XPC transport limits");
+        std::abort(); // Direct construction requires valid options; use make for checked construction.
       }
 
       queue_ = dispatch_queue_create("org.pqrs.xpc.transport",
