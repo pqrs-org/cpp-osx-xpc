@@ -1,6 +1,6 @@
 #pragma once
 
-// pqrs::osx::xpc v10.1.0
+// pqrs::osx::xpc v11.0.0
 
 // (C) Copyright Takayama Fumihiko 2026.
 // Distributed under the Boost Software License, Version 1.0.
