@@ -104,6 +104,42 @@ public:
       value.handle_reply(id, value.next_request_id_, event);
     });
   }
+  // Exercise both native callback orderings without relying on XPC delivery
+  // timing.
+  static session_id
+  deliver_signature_rejection(transport<client_options>& value, bool ready,
+                              bool reply_first,
+                              completion_with_context completion) {
+    __block session_id session = 0;
+    dispatch_sync(value.queue_, ^{
+      auto [id, target] = value.peers_.add(connection{});
+      if (ready) {
+        value.mark_ready_for_communication(id, target);
+      }
+      session = target.make_context(id).session;
+      const auto request = ++value.next_request_id_;
+      target.add_pending_request(
+          request,
+          {
+              .completion = ready ? completion : completion_with_context{},
+              .deadline = std::chrono::steady_clock::now() + 1s,
+              .handshake = !ready,
+          });
+      auto event = const_cast<xpc_object_t>(
+          static_cast<const void*>(XPC_ERROR_PEER_CODE_SIGNING_REQUIREMENT));
+      if (reply_first) {
+        value.handle_reply(id, request, event);
+      }
+      value.handle_event(id, event);
+      if (!reply_first) {
+        value.handle_reply(id, request, event);
+      }
+      // A subsequent tick must not restart a client stopped by signature
+      // rejection.
+      value.tick();
+    });
+    return session;
+  }
   // Call on the transport queue to simulate interruption and readiness with
   // the same peer ID, as happens when XPC reuses the connection.
   static session_id reopen_peer(transport<client_options>& value, peer_id id) {
@@ -2232,6 +2268,67 @@ int main() {
     expect(terminations == 1);
     expect(session_ends == 0);
   };
+
+  "signature rejection stops the client regardless of callback ordering"_test =
+      [&] {
+        for (bool ready : {false, true}) {
+          for (bool reply_first : {false, true}) {
+            std::atomic_int recoveries{0}, retries{0}, starts{0}, ends{0},
+                completions{0};
+            std::atomic<session_id> ended_session{0}, completion_session{0};
+            auto connection =
+                impl::transport_test_access::make(dispatcher, client_options{});
+            auto subscription = connection.connect({
+                .client_recovery_required =
+                    [&](const auto& request) {
+                      expect(dispatcher->dispatcher_thread());
+                      expect(request.error ==
+                             make_error_code(errc::signature_rejected));
+                      expect(request.recommended_action ==
+                             client_recovery_action::
+                                 recreate_client_after_peer_update);
+                      ++recoveries;
+                    },
+                .connection_retry_scheduled = [&](const auto&) {
+                  ++retries;
+                },
+                .session_started = [&](const auto&) {
+                  ++starts;
+                },
+                .session_ended = [&](const auto& context, const auto& error) {
+                  expect(error ==
+                         make_error_code(errc::signature_rejected));
+                  ended_session = context.session;
+                  ++ends;
+                },
+            });
+            const auto session =
+                impl::transport_test_access::deliver_signature_rejection(
+                    connection, ready, reply_first,
+                    [&](auto result, auto context) {
+                      expect(dispatcher->dispatcher_thread());
+                      expect(!result &&
+                             result.error() ==
+                                 make_error_code(errc::signature_rejected));
+                      completion_session = context.ended_session.value_or(0);
+                      ++completions;
+                    });
+            // Drain all notifications, including a possible duplicate recovery
+            // from the second callback.
+            run_on_dispatcher(dispatcher, [] {});
+            expect(recoveries == 1);
+            expect(retries == 0);
+            expect(starts == (ready ? 1 : 0));
+            expect(ends == (ready ? 1 : 0));
+            expect(completions == (ready ? 1 : 0));
+            expect(ended_session == (ready ? session : 0));
+            expect(completion_session == (ready ? session : 0));
+            expect(connection.async_send(
+                       1, std::make_shared<const std::vector<uint8_t>>()) ==
+                   submission_result::permanent_failure);
+          }
+        }
+      };
 
   "listener reports setup failure before a session starts"_test = [&] {
     std::atomic<int> starts{0}, ends{0}, failures{0};

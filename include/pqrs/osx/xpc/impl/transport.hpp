@@ -1205,6 +1205,13 @@ private:
 
   void handle_connection_event_failure(peer_id id,
                                        errc error) {
+    if constexpr (!is_listener()) {
+      if (error == errc::signature_rejected) {
+        terminate_client(error, id);
+        return;
+      }
+    }
+
     fail_peer(id,
               error,
               error == errc::connection_interrupted
