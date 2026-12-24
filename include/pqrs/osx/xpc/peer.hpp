@@ -151,9 +151,8 @@ public:
   }
 
   std::optional<pending_request> take_pending_request(uint64_t id) {
-    if (auto it = pending_requests_.find(id); it != pending_requests_.end()) {
-      auto result = std::move(it->second);
-      pending_requests_.erase(it);
+    if (auto node = pending_requests_.extract(id); !node.empty()) {
+      auto result = std::move(node.mapped());
       if (!result.handshake) {
         --pending_application_request_count_;
       }

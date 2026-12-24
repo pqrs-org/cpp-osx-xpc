@@ -10,28 +10,44 @@ namespace pqrs::osx::xpc {
 
 // Handlers and completions run on the supplied dispatcher.
 // A listener starts at most once. listener_started reports local activation.
-// On listener_recovery_required, defer destruction until signal delivery has
-// returned, then follow listener_recovery_request::recommended_action if
-// continued service is required.
+// On listener_recovery_required, follow listener_recovery_request::recommended_action
+// if continued service is required.
 // Unexpected exceptions also stop processing and require owner recovery.
+// Destroy the transport to stop it; create a new instance to start again.
+// Keep callback state alive until destruction finishes. Defer destruction from
+// any handler until signal delivery has returned.
 class listener final : private impl::transport<listener_options> {
 public:
+  using impl::transport<listener_options>::handlers;
+
+  // Handlers are installed before automatic startup and retained until destruction.
+  // Startup is asynchronous; empty handlers are allowed.
+  // Handlers may run before make() returns. To reference the owning variable safely,
+  // create and assign the transport on its dispatcher.
   // Report invalid options without throwing. Standard C++ allocation failures may still throw.
   [[nodiscard]] static std::expected<std::unique_ptr<listener>, make_error> make(
       std::weak_ptr<pqrs::dispatcher::dispatcher> dispatcher,
-      const listener_options& options = {}) {
+      const listener_options& options = {},
+      handlers callbacks = {}) {
     if (!options.validate()) {
       return std::unexpected(make_error::invalid_options);
     }
-    return std::unique_ptr<listener>(new listener(std::move(dispatcher), options));
+    auto result = std::unique_ptr<listener>(new listener(std::move(dispatcher), options, std::move(callbacks)));
+    result->start_transport();
+    return result;
   }
 
 private:
   listener(std::weak_ptr<pqrs::dispatcher::dispatcher> dispatcher,
-           const listener_options& options)
-      : impl::transport<listener_options>(dispatcher, options) {}
+           const listener_options& options,
+           handlers callbacks)
+      : impl::transport<listener_options>(dispatcher, options, std::move(callbacks)) {}
 
 public:
+  // Discards queued dispatcher callbacks and pending work without delivering
+  // local session_ended or request-completion notifications. Native connections
+  // are cancelled and dispatcher work is detached before returning; the
+  // dispatcher can then be terminated.
   ~listener() override = default;
 
   using impl::transport<listener_options>::async_cancel_peer;
@@ -41,13 +57,10 @@ public:
   using impl::transport<listener_options>::async_request_with_context;
   using impl::transport<listener_options>::async_request_with_context_parameters;
   using impl::transport<listener_options>::async_send;
-  using impl::transport<listener_options>::async_start;
-  using impl::transport<listener_options>::async_stop;
   using impl::transport<listener_options>::connect;
   using impl::transport<listener_options>::copy_endpoint;
   using impl::transport<listener_options>::dispatcher_thread;
   using impl::transport<listener_options>::enqueue_to_dispatcher;
-  using impl::transport<listener_options>::handlers;
 };
 
 } // namespace pqrs::osx::xpc
