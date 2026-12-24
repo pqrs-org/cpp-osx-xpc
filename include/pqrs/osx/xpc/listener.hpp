@@ -45,9 +45,11 @@ private:
 
 public:
   // Discards queued dispatcher callbacks and pending work without delivering
-  // local session_ended or request-completion notifications. Native connections
-  // are cancelled and dispatcher work is detached before returning; the
-  // dispatcher can then be terminated.
+  // local session_ended or request-completion notifications. Returns after native
+  // connections finish cancelling, reply handlers finish, and the timer is cancelled.
+  // Objects retained by the caller, including reply tokens, have their own lifetime.
+  // The dispatcher can then be terminated. Destroy outside handlers and the
+  // transport's own queue; defer destruction from signal delivery.
   ~listener() override = default;
 
   using impl::transport<listener_options>::async_cancel_peer;

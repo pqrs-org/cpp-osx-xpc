@@ -42,6 +42,27 @@ public:
   }
 
   template <typename Options>
+  static auto operations(const transport<Options>& value) {
+    return value.operations_;
+  }
+
+  static size_t pending_count(const async_operations& value) {
+    std::lock_guard lock(value.state_->mutex);
+    return value.state_->count;
+  }
+
+  static object retain_listener_connection(transport<listener_options>& value, bool cancel) {
+    __block object retained;
+    dispatch_sync(value.queue_, ^{
+      retained = object(value.role_storage_.listener.get());
+      if (cancel) {
+        value.role_storage_.listener.cancel();
+      }
+    });
+    return retained;
+  }
+
+  template <typename Options>
   static void start(transport<Options>& value) {
     value.start_transport();
   }
@@ -2712,18 +2733,18 @@ int main() {
       std::promise<void> bound, ready;
       auto bound_result = bound.get_future();
       auto ready_result = ready.get_future();
-      auto service = make_transport<pqrs::osx::xpc::listener>(local_dispatcher, {}, {
-                                                                                        .listener_started = [&] {
-                                                                                          bound.set_value();
-                                                                                        },
-                                                                                    });
+      auto service = make_transport<pqrs::osx::xpc::listener>(local_dispatcher, listener_options({.tick_interval = 1h}), {
+                                                                                                                             .listener_started = [&] {
+                                                                                                                               bound.set_value();
+                                                                                                                             },
+                                                                                                                         });
       expect(bound_result.wait_for(5s) == std::future_status::ready) << fatal;
       auto connection = make_transport<pqrs::osx::xpc::client>(local_dispatcher,
-                                                               client_options({.client_parameters = {.endpoint = service->copy_endpoint()}}), {
-                                                                                                                                                  .session_started = [&](const auto&) {
-                                                                                                                                                    ready.set_value();
-                                                                                                                                                  },
-                                                                                                                                              });
+                                                               client_options({.common_parameters = {.tick_interval = 1h}, .client_parameters = {.endpoint = service->copy_endpoint()}}), {
+                                                                                                                                                                                              .session_started = [&](const auto&) {
+                                                                                                                                                                                                ready.set_value();
+                                                                                                                                                                                              },
+                                                                                                                                                                                          });
       expect(ready_result.wait_for(5s) == std::future_status::ready) << fatal;
       auto destroy = [&] {
         connection.reset();
@@ -2736,6 +2757,106 @@ int main() {
       }
       local_dispatcher->terminate();
     }
+  };
+
+  "destruction completes cancellation with retained native handles and long timer waits"_test = [&] {
+    using access = impl::transport_test_access;
+    for (bool destroy_on_dispatcher : {false, true}) {
+      for (bool already_cancelled : {false, true}) {
+        using observed = std::pair<object, pqrs::not_null_shared_ptr_t<impl::async_operations>>;
+        std::promise<observed> ready;
+        auto prepared = ready.get_future();
+        std::promise<void> destroy;
+        auto begin_destruction = destroy.get_future();
+        std::promise<void> destroyed;
+        auto finished = destroyed.get_future();
+        auto exercise = [&] {
+          {
+            auto owner = access::make<listener_options>(dispatcher, listener_options({.tick_interval = 1h}));
+            access::start(owner);
+            auto native = access::retain_listener_connection(owner, already_cancelled);
+            ready.set_value({std::move(native), access::operations(owner)});
+            begin_destruction.wait();
+          }
+          destroyed.set_value();
+        };
+        std::thread thread([&] {
+          if (destroy_on_dispatcher) {
+            run_on_dispatcher(dispatcher, exercise);
+          } else {
+            exercise();
+          }
+        });
+        auto [native, operations] = prepared.get();
+        expect(static_cast<bool>(native));
+        destroy.set_value();
+        // Native handles and reply tokens retained by callers must not delay
+        // cancellation completion or force the one-hour timer to expire.
+        expect(finished.wait_for(5s) == std::future_status::ready);
+        native = {};
+        thread.join();
+        expect(access::pending_count(*operations) == 0_u);
+      }
+    }
+  };
+
+  "destruction drains native replies even while remote reply tokens are retained"_test = [&] {
+    using access = impl::transport_test_access;
+    std::atomic<peer_id> server_peer{0}, client_peer{0};
+    std::atomic_size_t requests{0}, client_completions{0};
+    std::vector<reply_token> held_replies;
+    const auto hold_reply = [&](const auto& context, const auto&) {
+      held_replies.push_back(context.reply);
+      ++requests;
+    };
+    auto listener_operations = [&] {
+      auto service = access::make<listener_options>(dispatcher, listener_options({.tick_interval = 1h}));
+      auto service_subscription = service.connect({
+          .session_started = [&](const auto& context) {
+            server_peer = context.id;
+          },
+          .request_received = hold_reply,
+      });
+      access::start(service);
+      auto client_operations = [&] {
+        auto connection = access::make<client_options>(dispatcher, client_options({
+                                                                       .common_parameters = {.tick_interval = 1h},
+                                                                       .client_parameters = {.endpoint = service.copy_endpoint()},
+                                                                   }));
+        auto client_subscription = connection.connect({
+            .session_started = [&](const auto& context) {
+              client_peer = context.id;
+            },
+            .request_received = hold_reply,
+        });
+        access::start(connection);
+        expect(wait_for("both peers before draining native replies", [&] {
+          return server_peer != 0 && client_peer != 0;
+        })) << fatal;
+        auto payload = std::make_shared<const std::vector<uint8_t>>(1, 42);
+        expect(connection.async_request({
+                   .id = client_peer,
+                   .data = payload,
+                   .completion = [&](auto) {
+                     ++client_completions;
+                   },
+               }) == submission_result::accepted);
+        expect(service.async_request({
+                   .id = server_peer,
+                   .data = payload,
+                   .completion = [](auto) {},
+               }) == submission_result::accepted);
+        expect(wait_for("both outstanding native replies", [&] {
+          return requests == 2;
+        })) << fatal;
+        return access::operations(connection);
+      }();
+      expect(access::pending_count(*client_operations) == 0_u);
+      expect(client_completions.load() == 0_u);
+      return access::operations(service);
+    }();
+    expect(access::pending_count(*listener_operations) == 0_u);
+    expect(held_replies.size() == 2_u);
   };
 
   // Exercise queued events/timers during destruction under AddressSanitizer.

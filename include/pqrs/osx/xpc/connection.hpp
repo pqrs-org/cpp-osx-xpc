@@ -5,6 +5,7 @@
 // (See https://www.boost.org/LICENSE_1_0.txt)
 
 #include "dictionary.hpp"
+#include "impl/async_operations.hpp"
 #include "object.hpp"
 #include "options.hpp"
 #include "peer_identity.hpp"
@@ -18,9 +19,14 @@
 namespace pqrs::osx::xpc {
 
 class peer;
+namespace impl {
+template <typename Options>
+class transport;
+}
 
 // Owns a connection and cancels it before releasing it. Operations, including
 // destruction, must be serialized by the caller with the event handler.
+// Cancellation is asynchronous; an owning transport waits for its completion.
 class connection final {
 public:
   connection() noexcept = default;
@@ -29,15 +35,15 @@ public:
 
   connection(connection&& other) noexcept
       : value_(std::move(other.value_)),
-        resumed_(std::exchange(other.resumed_,
-                               false)) {}
+        resumed_(std::exchange(other.resumed_, false)),
+        cancellation_(std::move(other.cancellation_)) {}
 
   connection& operator=(connection&& other) noexcept {
     if (this != &other) {
       cancel();
       value_ = std::move(other.value_);
-      resumed_ = std::exchange(other.resumed_,
-                               false);
+      resumed_ = std::exchange(other.resumed_, false);
+      cancellation_ = std::move(other.cancellation_);
     }
     return *this;
   }
@@ -105,8 +111,21 @@ public:
 
   void set_event_handler(xpc_handler_t handler) noexcept {
     if (auto connection = get()) {
-      xpc_connection_set_event_handler(connection,
-                                       handler);
+      if (auto state = cancellation_) {
+        xpc_connection_set_event_handler(connection, ^(xpc_object_t event) {
+          if (event == XPC_ERROR_CONNECTION_INVALID) {
+            // Release the pending cancellation only after its last handler returns.
+            // An already invalid connection will not deliver a second invalid event.
+            auto completed = std::move(state->pending);
+            state->pending.reset();
+            handler(event);
+          } else {
+            handler(event);
+          }
+        });
+      } else {
+        xpc_connection_set_event_handler(connection, handler);
+      }
     }
   }
 
@@ -132,7 +151,17 @@ public:
 
   void cancel() noexcept {
     if (auto connection = get()) {
-      set_event_handler(^(xpc_object_t){});
+      auto state = cancellation_;
+      set_event_handler(^(xpc_object_t event) {
+        // Reject accepted peers that were already in flight when a listener
+        // started cancelling, including peers that never reached its transport.
+        if (xpc_get_type(event) == XPC_TYPE_CONNECTION) {
+          auto rejected = from_peer(static_cast<xpc_connection_t>(event));
+          if (state) {
+            rejected.track_cancellation(state->operations, state->queue);
+          }
+        }
+      });
 
       // A suspended connection must be resumed before its final release,
       // including when configuration fails before the first resume.
@@ -141,6 +170,7 @@ public:
       xpc_connection_cancel(connection);
       value_ = object();
       resumed_ = false;
+      cancellation_.reset();
     }
   }
 
@@ -188,6 +218,29 @@ public:
 
 private:
   friend class peer;
+  template <typename Options>
+  friend class impl::transport;
+
+  struct cancellation final {
+    cancellation(pqrs::not_null_shared_ptr_t<impl::async_operations> operations, dispatch_queue_t queue)
+        : operations(std::move(operations)), queue(queue), pending(this->operations->make_token()) {}
+
+    const pqrs::not_null_shared_ptr_t<impl::async_operations> operations;
+    const dispatch_queue_t queue;
+    // Accessed only on the connection's serial target queue.
+    std::optional<impl::async_operations::token> pending;
+  };
+
+  // Register before activation/configuration, so rejection and setup failures
+  // are tracked too. Cancellation handlers must never unwind into libdispatch.
+  void track_cancellation(pqrs::not_null_shared_ptr_t<impl::async_operations> operations,
+                          dispatch_queue_t queue) noexcept {
+    if (get()) {
+      set_target_queue(queue);
+      cancellation_ = std::make_shared<cancellation>(std::move(operations), queue);
+      set_event_handler(^(xpc_object_t){});
+    }
+  }
 
   // Call only after communication with the remote peer has succeeded.
   [[nodiscard]] std::optional<peer_identity> get_peer_identity() const noexcept {
@@ -215,5 +268,6 @@ private:
 
   object value_;
   bool resumed_{false};
+  std::shared_ptr<cancellation> cancellation_;
 };
 } // namespace pqrs::osx::xpc

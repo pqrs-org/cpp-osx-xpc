@@ -15,10 +15,12 @@
 #include "../reply_token.hpp"
 #include "../request_context.hpp"
 #include "../types.hpp"
+#include "async_operations.hpp"
 #include "send_submission_queue.hpp"
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <dispatch/dispatch.h>
 #include <exception>
 #include <expected>
@@ -152,27 +154,47 @@ private:
       initial_subscription_ = connect(std::move(callbacks));
       queue_ = dispatch_queue_create("org.pqrs.xpc.transport",
                                      DISPATCH_QUEUE_SERIAL);
+      dispatch_queue_set_specific(queue_, &queue_key_, this, nullptr);
+      tick_timer_ = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue_);
+      auto lifetime = operations_->make_token();
+      dispatch_source_set_event_handler(tick_timer_, ^{
+        static_cast<void>(lifetime);
+        tick();
+      });
+      dispatch_source_set_cancel_handler(tick_timer_, ^{
+        static_cast<void>(lifetime);
+      });
+      dispatch_activate(tick_timer_);
     });
   }
 
   transport(const transport&) = delete;
 
 public:
-  // Detach callbacks before synchronizing connection cancellation with the
-  // transport queue. After return, the caller may terminate its dispatcher.
+  // Detach callbacks, then wait for connection cancellation, replies, and the timer
+  // to release their asynchronous work. The transport queue must remain free.
   ~transport() override {
+    if (dispatch_get_specific(&queue_key_) == this) {
+      std::abort();
+    }
     detach_from_dispatcher();
 
     dispatch_sync(
         queue_,
         ^{
           *alive_ = false;
+          dispatch_source_cancel(tick_timer_);
+          dispatch_release(tick_timer_);
+          tick_timer_ = nullptr;
           if constexpr (is_listener()) {
             role_storage_.listener.cancel();
           }
           clear_peers();
         });
 
+    operations_->wait();
+    // Finish the last cancellation callback before releasing the queue and members.
+    dispatch_sync(queue_, ^{});
     dispatch_release(queue_);
   }
 
@@ -672,9 +694,8 @@ private:
         dispatch_async(
             queue_,
             ^{
-              // This block can run after destruction. The captured lifetime flag
-              // survives the transport and is accessed only on queue_. Check it
-              // before touching this; stop_on_unexpected_exception() cleans up protocol state on this queue.
+              // Shutdown may already be in progress. The flag is accessed only
+              // on queue_; cleanup of protocol state also belongs to this queue.
               if (!*alive) {
                 return;
               }
@@ -771,6 +792,7 @@ private:
 
     listener = connection::create_listener(options_,
                                            queue_);
+    listener.track_cancellation(operations_, queue_);
     if (!listener.get()) {
       terminate_listener(errc::connection_invalid);
       return;
@@ -782,31 +804,28 @@ private:
     }
 
     auto alive = alive_;
+    auto operations = operations_;
+    auto queue = queue_;
     listener.set_event_handler(
         ^(xpc_object_t event) {
-          if (!*alive) {
-            return;
-          }
-
-          run_guarded([&] {
-            if (xpc_get_type(event) == XPC_TYPE_CONNECTION) {
-              // Take ownership before checking the limit so a rejected suspended
-              // connection is resumed, cancelled, and released by RAII.
-              auto peer_connection = connection::from_peer(static_cast<xpc_connection_t>(event));
-
-              if (!is_active() ||
-                  peers_.size() >= options_.listener_parameters.max_peer_count) {
-                return;
-              }
-
-              // Reject this connection if its signing requirement cannot be applied.
-              if (!add_peer(std::move(peer_connection))) {
-                return;
-              }
-            } else {
-              terminate_listener(connection_error(event));
+          if (xpc_get_type(event) == XPC_TYPE_CONNECTION) {
+            // Own and track even a suspended peer delivered during shutdown or
+            // recovery. Returning rejects it without leaving cancellation behind.
+            auto peer_connection = connection::from_peer(static_cast<xpc_connection_t>(event));
+            peer_connection.track_cancellation(operations, queue);
+            if (!*alive) {
+              return;
             }
-          });
+            run_guarded([&] {
+              if (is_active() && peers_.size() < options_.listener_parameters.max_peer_count) {
+                static_cast<void>(add_peer(std::move(peer_connection)));
+              }
+            });
+          } else if (*alive) {
+            run_guarded([&] {
+              terminate_listener(connection_error(event));
+            });
+          }
         });
 
     listener.resume();
@@ -821,6 +840,7 @@ private:
   {
     auto connection = connection::create_client(options_,
                                                 queue_);
+    connection.track_cancellation(operations_, queue_);
     if (!connection.get()) {
       enqueue_notification([this] {
         notify<&handlers::connection_retry_scheduled>(make_error_code(errc::connection_invalid));
@@ -1033,12 +1053,14 @@ private:
         });
 
     auto alive = alive_;
+    auto lifetime = operations_->make_token();
     connection::send_message_with_reply_parameters send_message_parameters{
         .message = parameters.message,
         .queue = queue_,
     };
     // Assign the Block separately because clang-format misformats a Block in a designated initializer.
     send_message_parameters.handler = ^(xpc_object_t event) {
+      static_cast<void>(lifetime);
       if (!*alive) {
         return;
       }
@@ -1266,25 +1288,21 @@ private:
       return;
     }
 
-    auto alive = alive_;
-    dispatch_after(
+    dispatch_source_set_timer(
+        tick_timer_,
         dispatch_time(DISPATCH_TIME_NOW,
                       std::chrono::duration_cast<std::chrono::nanoseconds>(
                           options_.common_parameters.tick_interval)
                           .count()),
-        queue_,
-        ^{
-          if (!*alive) {
-            return;
-          }
-
-          tick();
-        });
+        DISPATCH_TIME_FOREVER, 0);
   }
 
   const Options options_;
 
+  inline static const char queue_key_{};
   dispatch_queue_t queue_{nullptr};
+  dispatch_source_t tick_timer_{nullptr};
+  const not_null_shared_ptr_t<async_operations> operations_{std::make_shared<async_operations>()};
   pqrs::not_null_shared_ptr_t<bool> alive_{std::make_shared<bool>(true)}; // only accessed on queue_
   pqrs::not_null_shared_ptr_t<std::atomic<lifecycle_state>> lifecycle_{
       std::make_shared<std::atomic<lifecycle_state>>(lifecycle_state::active)};
