@@ -8,6 +8,7 @@
 #include "types.hpp"
 #include <chrono>
 #include <cstddef>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -20,11 +21,11 @@ namespace pqrs::osx::xpc {
 // All operations and access to returned peers must run on the transport queue.
 class peers final {
 public:
-  std::pair<peer_id, peer&> add(connection connection) {
+  std::pair<peer_id, peer&> add(connection connection, std::optional<std::chrono::steady_clock::time_point> handshake_deadline = std::nullopt) {
     // Peer ID wraparound is intentionally permitted.
     auto id = ++next_peer_id_;
     auto [it, inserted] = peers_.try_emplace(id,
-                                             std::move(connection));
+                                             std::move(connection), handshake_deadline);
     return {id, it->second};
   }
 
@@ -69,6 +70,7 @@ public:
 
   struct tick_actions final {
     std::vector<peer_id> expired_peer_ids;
+    std::vector<peer_id> handshake_expired_peer_ids;
     std::vector<peer_id> handshake_retry_target_peer_ids;
   };
 
@@ -76,6 +78,9 @@ public:
   [[nodiscard]] tick_actions collect_tick_actions(std::chrono::steady_clock::time_point now) const {
     tick_actions result;
     for (const auto& [id, peer] : peers_) {
+      if (peer.handshake_expired(now)) {
+        result.handshake_expired_peer_ids.push_back(id);
+      }
       if (peer.has_expired_pending_request(now)) {
         result.expired_peer_ids.push_back(id);
       }

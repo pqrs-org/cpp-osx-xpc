@@ -87,11 +87,12 @@ struct listener_options final : public common_options {
     // Maximum number of accepted peer connections retained by this listener.
     // Must be positive. Connections beyond this limit are cancelled before
     // they enter the application protocol handshake.
-    // The listener does not time out accepted peers while waiting for the hello
-    // message, so unsigned silent connections could occupy every slot. Production
-    // listeners should set signing_requirement to restrict slots to trusted peers;
-    // without that trust boundary, max_peer_count only bounds resource usage.
-    size_t max_peer_count{128};
+    size_t max_peer_count{1024};
+
+    // Maximum wait for the first hello on an accepted connection. The deadline
+    // ends when the protocol handshake succeeds, independent of dispatcher delivery.
+    // Established idle peers are unaffected. Must be positive and at most one hour.
+    std::chrono::milliseconds handshake_timeout{30000};
   };
 
   struct configuration final {
@@ -110,7 +111,9 @@ struct listener_options final : public common_options {
 
   [[nodiscard]] bool validate() const noexcept {
     return common_parameters.validate() &&
-           listener_parameters.max_peer_count > 0;
+           listener_parameters.max_peer_count > 0 &&
+           listener_parameters.handshake_timeout > std::chrono::milliseconds::zero() &&
+           listener_parameters.handshake_timeout <= std::chrono::hours{1};
   }
 
   parameters listener_parameters;

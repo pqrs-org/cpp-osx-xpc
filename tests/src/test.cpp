@@ -62,6 +62,24 @@ public:
     return retained;
   }
 
+  // XPC establishes outbound connections lazily on the first send. Inject an
+  // accepted-but-silent peer to test the listener deadline independently of that.
+  static peer_id add_silent_peer(transport<listener_options>& value) {
+    __block peer_id id = 0;
+    dispatch_sync(value.queue_, ^{
+      id = value.add_peer(connection{}).value();
+    });
+    return id;
+  }
+
+  static void deliver_hello(transport<listener_options>& value, peer_id id) {
+    dispatch_sync(value.queue_, ^{
+      if (auto peer = value.peers_.find(id)) {
+        value.handle_hello(id, *peer, dictionary{});
+      }
+    });
+  }
+
   template <typename Options>
   static void start(transport<Options>& value) {
     value.start_transport();
@@ -2857,6 +2875,83 @@ int main() {
     }();
     expect(access::pending_count(*listener_operations) == 0_u);
     expect(held_replies.size() == 2_u);
+  };
+
+  "listener handshake limits validate defaults and deadlines"_test = [] {
+    expect(listener_options{}.listener_parameters.max_peer_count == 1024_u);
+    expect(listener_options{}.listener_parameters.handshake_timeout == 30s);
+    for (auto timeout : {0ms, -1ms, std::chrono::duration_cast<std::chrono::milliseconds>(1h + 1ms)}) {
+      expect(!listener_options({.listener_parameters = {.handshake_timeout = timeout}}).validate());
+    }
+    expect(listener_options({.listener_parameters = {.handshake_timeout = 1h}}).validate());
+  };
+
+  "silent accepted peers time out and release their connection slot"_test = [&] {
+    std::atomic_size_t timed_out{0}, sessions{0}, ended{0};
+    auto listener = impl::transport_test_access::make<listener_options>(dispatcher, listener_options({
+                                                                                        .common_parameters = {.tick_interval = 10ms},
+                                                                                        .listener_parameters = {.max_peer_count = 1, .handshake_timeout = 200ms},
+                                                                                    }));
+    auto subscription = listener.connect({
+        .session_started = [&](const auto&) {
+          ++sessions;
+        },
+        .session_ended = [&](const auto&, const auto&) {
+          ++ended;
+        },
+        .peer_setup_failed = [&](const auto& context, const auto& error) {
+          expect(error == make_error_code(errc::handshake_timeout));
+          expect(!context.identity);
+          ++timed_out;
+        },
+    });
+    impl::transport_test_access::start(listener);
+    const auto endpoint = listener.copy_endpoint();
+    impl::transport_test_access::add_silent_peer(listener);
+    expect(wait_for("the silent peer's initial handshake to expire", [&] {
+      return timed_out == 1;
+    })) << fatal;
+    expect(sessions.load() == 0_u);
+    std::atomic_size_t ready{0};
+    auto client = make_transport<pqrs::osx::xpc::client>(dispatcher, client_options({.client_parameters = {.endpoint = endpoint}}), {
+                                                                                                                                        .session_started = [&](const auto&) {
+                                                                                                                                          ++ready;
+                                                                                                                                        },
+                                                                                                                                    });
+    expect(wait_for("a normal peer to use the released slot", [&] {
+      return sessions == 1 && ready == 1;
+    })) << fatal;
+    // This deadline covers the first hello only; an established idle peer stays open.
+    std::this_thread::sleep_for(450ms);
+    expect(ready.load() == 1_u);
+    expect(sessions.load() == 1_u);
+    expect(ended.load() == 0_u);
+    expect(timed_out.load() == 1_u);
+  };
+
+  "late hello is rejected before the next listener timer tick"_test = [&] {
+    std::atomic_size_t timed_out{0}, sessions{0};
+    auto listener = impl::transport_test_access::make<listener_options>(dispatcher, listener_options({
+                                                                                        .common_parameters = {.tick_interval = 1h},
+                                                                                        .listener_parameters = {.handshake_timeout = 50ms},
+                                                                                    }));
+    auto subscription = listener.connect({
+        .session_started = [&](const auto&) {
+          ++sessions;
+        },
+        .peer_setup_failed = [&](const auto&, const auto& error) {
+          expect(error == make_error_code(errc::handshake_timeout));
+          ++timed_out;
+        },
+    });
+    impl::transport_test_access::start(listener);
+    const auto id = impl::transport_test_access::add_silent_peer(listener);
+    std::this_thread::sleep_for(100ms);
+    impl::transport_test_access::deliver_hello(listener, id);
+    expect(wait_for("late hello rejection without a timer tick", [&] {
+      return timed_out == 1;
+    })) << fatal;
+    expect(sessions.load() == 0_u);
   };
 
   // Exercise queued events/timers during destruction under AddressSanitizer.

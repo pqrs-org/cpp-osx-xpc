@@ -861,7 +861,11 @@ private:
       return std::unexpected(errc::invalid_signing_requirement);
     }
 
-    auto added_peer = peers_.add(std::move(connection));
+    std::optional<std::chrono::steady_clock::time_point> handshake_deadline;
+    if constexpr (is_listener()) {
+      handshake_deadline = std::chrono::steady_clock::now() + options_.listener_parameters.handshake_timeout;
+    }
+    auto added_peer = peers_.add(std::move(connection), handshake_deadline);
     auto id = added_peer.first;
     auto& peer_connection = added_peer.second.get_connection();
 
@@ -951,6 +955,10 @@ private:
   void handle_hello(peer_id id,
                     peer& target_peer,
                     std::optional<dictionary> reply) {
+    if (target_peer.handshake_expired(std::chrono::steady_clock::now())) {
+      invalidate(id, errc::handshake_timeout);
+      return;
+    }
     if (!is_listener() ||
         !reply) {
       invalidate(id,
@@ -1269,6 +1277,9 @@ private:
         }
       }
 
+      for (auto id : actions.handshake_expired_peer_ids) {
+        invalidate(id, errc::handshake_timeout);
+      }
       for (auto id : actions.expired_peer_ids) {
         invalidate(id,
                    errc::request_timeout);
