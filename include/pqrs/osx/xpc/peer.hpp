@@ -120,6 +120,10 @@ public:
            now >= handshake_retry_at_;
   }
 
+  [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> handshake_deadline() const noexcept {
+    return handshake_deadline_;
+  }
+
   [[nodiscard]] bool handshake_expired(std::chrono::steady_clock::time_point now) const noexcept {
     return handshake_deadline_ && now >= *handshake_deadline_;
   }

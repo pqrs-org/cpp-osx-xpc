@@ -27,10 +27,14 @@ public:
     enqueue_to_dispatcher([this] {
       // Construct and assign on the dispatcher so handlers see initialized owners.
       // nullopt allows unsigned peers for this local demonstration.
-      auto result = pqrs::osx::xpc::listener::make(
-          dispatcher_,
-          listener_options({.common_parameters = {.signing_requirement = std::nullopt}}),
-          {
+      auto result = pqrs::osx::xpc::listener::make({
+          .dispatcher = dispatcher_,
+          .options = listener_options({
+              .common_parameters = {
+                  .signing_requirement = std::nullopt,
+              },
+          }),
+          .handlers = {
               .listener_started = [this] {
                 create_client();
               },
@@ -48,9 +52,10 @@ public:
                   finish(1);
                 }
               },
-          });
+          },
+      });
       if (!result) {
-        std::cerr << "Invalid listener options\n";
+        std::cerr << "Could not create XPC listener\n";
         finish(1);
         return;
       }
@@ -61,13 +66,13 @@ public:
 
 private:
   void create_client() {
-    auto result = pqrs::osx::xpc::client::make(
-        dispatcher_,
-        client_options({
+    auto result = pqrs::osx::xpc::client::make({
+        .dispatcher = dispatcher_,
+        .options = client_options({
             .common_parameters = {.signing_requirement = std::nullopt},
             .client_parameters = {.endpoint = listener_->copy_endpoint()},
         }),
-        {
+        .handlers = {
             .client_recovery_required = [this](const auto& request) {
               std::cerr << "Client recovery required: " << request.error.message() << '\n';
               finish(1);
@@ -105,9 +110,10 @@ private:
                 finish(1);
               }
             },
-        });
+        },
+    });
     if (!result) {
-      std::cerr << "Invalid client options\n";
+      std::cerr << "Could not create XPC client\n";
       finish(1);
       return;
     }

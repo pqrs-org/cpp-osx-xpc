@@ -18,6 +18,7 @@ namespace pqrs::osx::xpc {
 
 enum class make_error {
   invalid_options,
+  dispatcher_unavailable,
 };
 
 // Describes local submission. Accepted requests report their eventual result

@@ -884,7 +884,9 @@ private:
 
     peer_connection.resume();
 
-    if constexpr (!is_listener()) {
+    if constexpr (is_listener()) {
+      schedule_tick();
+    } else {
       begin_handshake(id);
     }
 
@@ -1268,6 +1270,7 @@ private:
   }
 
   void tick() noexcept {
+    tick_at_.reset();
     run_guarded([&] {
       auto now = std::chrono::steady_clock::now();
       auto actions = peers_.collect_tick_actions(now);
@@ -1292,17 +1295,30 @@ private:
       }
     });
 
-    // tick can stop during its work. Do not reserve another timer in that case.
+    schedule_tick();
+  }
+
+  // Run on queue_. New accepted peers can shorten the next wait, but never
+  // postpone an already scheduled tick. Reuse the same cancellable timer.
+  void schedule_tick() noexcept {
     if (!is_active()) {
       return;
     }
-
+    const auto now = std::chrono::steady_clock::now();
+    auto next = now + options_.common_parameters.tick_interval;
+    if constexpr (is_listener()) {
+      if (auto deadline = peers_.next_handshake_deadline(); deadline && *deadline < next) {
+        next = *deadline;
+      }
+    }
+    if (tick_at_ && *tick_at_ <= next) {
+      return;
+    }
+    tick_at_ = next;
+    const auto delay = next > now ? next - now : std::chrono::steady_clock::duration::zero();
     dispatch_source_set_timer(
         tick_timer_,
-        dispatch_time(DISPATCH_TIME_NOW,
-                      std::chrono::duration_cast<std::chrono::nanoseconds>(
-                          options_.common_parameters.tick_interval)
-                          .count()),
+        dispatch_time(DISPATCH_TIME_NOW, std::chrono::duration_cast<std::chrono::nanoseconds>(delay).count()),
         DISPATCH_TIME_FOREVER, 0);
   }
 
@@ -1311,6 +1327,7 @@ private:
   inline static const char queue_key_{};
   dispatch_queue_t queue_{nullptr};
   dispatch_source_t tick_timer_{nullptr};
+  std::optional<std::chrono::steady_clock::time_point> tick_at_; // only accessed on queue_
   const not_null_shared_ptr_t<async_operations> operations_{std::make_shared<async_operations>()};
   pqrs::not_null_shared_ptr_t<bool> alive_{std::make_shared<bool>(true)}; // only accessed on queue_
   pqrs::not_null_shared_ptr_t<std::atomic<lifecycle_state>> lifecycle_{

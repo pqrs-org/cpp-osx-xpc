@@ -72,6 +72,13 @@ public:
     return id;
   }
 
+  static void pause_ticks(transport<listener_options>& value) {
+    dispatch_sync(value.queue_, ^{
+      dispatch_source_set_timer(value.tick_timer_, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+      value.tick_at_.reset();
+    });
+  }
+
   static void deliver_hello(transport<listener_options>& value, peer_id id) {
     dispatch_sync(value.queue_, ^{
       if (auto peer = value.peers_.find(id)) {
@@ -141,7 +148,11 @@ std::unique_ptr<T> make_transport(
     std::weak_ptr<pqrs::dispatcher::dispatcher> dispatcher,
     const std::conditional_t<std::is_same_v<T, client>, client_options, listener_options>& options = {},
     typename T::handlers callbacks = {}) {
-  auto result = T::make(std::move(dispatcher), options, std::move(callbacks));
+  auto result = T::make({
+      .dispatcher = std::move(dispatcher),
+      .options = options,
+      .handlers = std::move(callbacks),
+  });
   if (!result) {
     std::abort();
   }
@@ -226,8 +237,12 @@ int main() {
     // Accept the defaults, a higher payload limit, and an empty-only payload limit.
     expect(listener_options{}.validate());
     expect(client_options{}.validate());
-    expect(static_cast<bool>(listener::make(dispatcher)));
-    expect(static_cast<bool>(client::make(dispatcher)));
+    expect(static_cast<bool>(listener::make({
+        .dispatcher = dispatcher,
+    })));
+    expect(static_cast<bool>(client::make({
+        .dispatcher = dispatcher,
+    })));
 
     for (auto limit : {&common_options::parameters::max_pending_send_count,
                        &common_options::parameters::max_pending_request_count,
@@ -237,8 +252,14 @@ int main() {
       parameters.*limit = 0;
       expect(!client_options(parameters).validate());
       expect(!listener_options(parameters).validate());
-      expect(!client::make(dispatcher, client_options(parameters)));
-      expect(!listener::make(dispatcher, listener_options(parameters)));
+      expect(!client::make({
+          .dispatcher = dispatcher,
+          .options = client_options(parameters),
+      }));
+      expect(!listener::make({
+          .dispatcher = dispatcher,
+          .options = listener_options(parameters),
+      }));
 
       parameters.*limit = 1;
       expect(client_options(parameters).validate());
@@ -279,7 +300,10 @@ int main() {
     });
     expect(!listener.validate());
 
-    auto invalid_listener = pqrs::osx::xpc::listener::make(dispatcher, listener);
+    auto invalid_listener = pqrs::osx::xpc::listener::make({
+        .dispatcher = dispatcher,
+        .options = listener,
+    });
     expect(!invalid_listener);
     expect(invalid_listener.error() == make_error::invalid_options);
 
@@ -327,7 +351,10 @@ int main() {
     });
     expect(!invalid_client_options.validate());
 
-    auto invalid_client = pqrs::osx::xpc::client::make(dispatcher, invalid_client_options);
+    auto invalid_client = pqrs::osx::xpc::client::make({
+        .dispatcher = dispatcher,
+        .options = invalid_client_options,
+    });
     expect(!invalid_client);
     expect(invalid_client.error() == make_error::invalid_options);
 
@@ -356,7 +383,10 @@ int main() {
                                       nullptr)
                 .get());
 
-    expect(!pqrs::osx::xpc::client::make(dispatcher, options));
+    expect(!pqrs::osx::xpc::client::make({
+        .dispatcher = dispatcher,
+        .options = options,
+    }));
   };
 
   "empty connection operations are safe and report missing connection"_test = [] {
@@ -2889,7 +2919,7 @@ int main() {
   "silent accepted peers time out and release their connection slot"_test = [&] {
     std::atomic_size_t timed_out{0}, sessions{0}, ended{0};
     auto listener = impl::transport_test_access::make<listener_options>(dispatcher, listener_options({
-                                                                                        .common_parameters = {.tick_interval = 10ms},
+                                                                                        .common_parameters = {.tick_interval = 1h},
                                                                                         .listener_parameters = {.max_peer_count = 1, .handshake_timeout = 200ms},
                                                                                     }));
     auto subscription = listener.connect({
@@ -2946,12 +2976,52 @@ int main() {
     });
     impl::transport_test_access::start(listener);
     const auto id = impl::transport_test_access::add_silent_peer(listener);
+    // Model a delayed timer callback so the receive path must enforce the deadline itself.
+    impl::transport_test_access::pause_ticks(listener);
     std::this_thread::sleep_for(100ms);
     impl::transport_test_access::deliver_hello(listener, id);
     expect(wait_for("late hello rejection without a timer tick", [&] {
       return timed_out == 1;
     })) << fatal;
     expect(sessions.load() == 0_u);
+  };
+
+  "factories reject unavailable dispatchers before native startup"_test = [] {
+    static_assert(std::is_aggregate_v<client::make_parameters>);
+    static_assert(std::is_aggregate_v<listener::make_parameters>);
+    using dispatcher_type = pqrs::dispatcher::dispatcher;
+    auto clock = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+    std::weak_ptr<dispatcher_type> expired;
+    {
+      auto retired = std::make_shared<dispatcher_type>(clock);
+      expired = retired;
+    }
+    auto stopped = std::make_shared<dispatcher_type>(clock);
+    stopped->terminate();
+    std::atomic_size_t callbacks{0};
+    for (const auto& target : std::array{std::weak_ptr<dispatcher_type>{}, expired, std::weak_ptr<dispatcher_type>{stopped}}) {
+      auto connection = client::make({
+          .dispatcher = target,
+          .handlers = {.connection_retry_scheduled = [&](const auto&) {
+            ++callbacks;
+          }},
+      });
+      auto service = listener::make({
+          .dispatcher = target,
+          .handlers = {.listener_started = [&] {
+            ++callbacks;
+          }},
+      });
+      expect(!connection);
+      expect(!service);
+      if (!connection) {
+        expect(connection.error() == make_error::dispatcher_unavailable);
+      }
+      if (!service) {
+        expect(service.error() == make_error::dispatcher_unavailable);
+      }
+    }
+    expect(callbacks.load() == 0_u);
   };
 
   // Exercise queued events/timers during destruction under AddressSanitizer.

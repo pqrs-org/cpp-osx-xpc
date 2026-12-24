@@ -20,19 +20,33 @@ class listener final : private impl::transport<listener_options> {
 public:
   using impl::transport<listener_options>::handlers;
 
+  struct make_parameters final {
+    // Keep this dispatcher alive until transport destruction finishes.
+    std::weak_ptr<pqrs::dispatcher::dispatcher> dispatcher;
+    listener_options options{};
+    listener::handlers handlers{};
+  };
+
   // Handlers are installed before automatic startup and retained until destruction.
   // Startup is asynchronous; empty handlers are allowed.
   // Handlers may run before make() returns. To reference the owning variable safely,
   // create and assign the transport on its dispatcher.
-  // Report invalid options without throwing. Standard C++ allocation failures may still throw.
-  [[nodiscard]] static std::expected<std::unique_ptr<listener>, make_error> make(
-      std::weak_ptr<pqrs::dispatcher::dispatcher> dispatcher,
-      const listener_options& options = {},
-      handlers callbacks = {}) {
-    if (!options.validate()) {
+  // Report an unavailable dispatcher or invalid options without throwing.
+  // Standard C++ allocation failures may still throw.
+  [[nodiscard]] static std::expected<std::unique_ptr<listener>, make_error> make(make_parameters parameters) {
+    if (!parameters.options.validate()) {
       return std::unexpected(make_error::invalid_options);
     }
-    auto result = std::unique_ptr<listener>(new listener(std::move(dispatcher), options, std::move(callbacks)));
+    // Hold a strong reference through registration and startup. An expired
+    // dispatcher or a rejected registration cannot deliver any notification.
+    auto dispatcher = parameters.dispatcher.lock();
+    if (!dispatcher) {
+      return std::unexpected(make_error::dispatcher_unavailable);
+    }
+    auto result = std::unique_ptr<listener>(new listener(dispatcher, parameters.options, std::move(parameters.handlers)));
+    if (!result->attached()) {
+      return std::unexpected(make_error::dispatcher_unavailable);
+    }
     result->start_transport();
     return result;
   }

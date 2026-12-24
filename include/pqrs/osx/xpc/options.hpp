@@ -91,6 +91,7 @@ struct listener_options final : public common_options {
 
     // Maximum wait for the first hello on an accepted connection. The deadline
     // ends when the protocol handshake succeeds, independent of dispatcher delivery.
+    // This deadline can wake the transport sooner than tick_interval.
     // Established idle peers are unaffected. Must be positive and at most one hour.
     std::chrono::milliseconds handshake_timeout{30000};
   };

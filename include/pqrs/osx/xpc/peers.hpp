@@ -68,6 +68,16 @@ public:
     return result;
   }
 
+  [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> next_handshake_deadline() const noexcept {
+    std::optional<std::chrono::steady_clock::time_point> earliest;
+    for (const auto& [id, peer] : peers_) {
+      if (auto deadline = peer.handshake_deadline(); deadline && (!earliest || *deadline < *earliest)) {
+        earliest = deadline;
+      }
+    }
+    return earliest;
+  }
+
   struct tick_actions final {
     std::vector<peer_id> expired_peer_ids;
     std::vector<peer_id> handshake_expired_peer_ids;
