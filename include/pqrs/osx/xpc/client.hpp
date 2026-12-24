@@ -41,7 +41,7 @@ private:
   client(std::weak_ptr<pqrs::dispatcher::dispatcher> dispatcher,
          const client_options& options,
          handlers callbacks)
-      : impl::transport<client_options>(dispatcher, options, std::move(callbacks)) {}
+      : impl::transport<client_options>(std::move(dispatcher), options, std::move(callbacks)) {}
 
 public:
   // Discards queued dispatcher callbacks and pending work without delivering

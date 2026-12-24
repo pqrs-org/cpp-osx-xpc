@@ -11,8 +11,8 @@
 #include "peer_identity.hpp"
 #include <cerrno>
 #include <dispatch/dispatch.h>
+#include <memory>
 #include <optional>
-#include <string>
 #include <utility>
 #include <xpc/xpc.h>
 

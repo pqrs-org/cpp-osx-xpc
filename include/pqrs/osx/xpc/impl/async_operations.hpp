@@ -9,7 +9,6 @@
 #include <memory>
 #include <mutex>
 #include <pqrs/gsl.hpp>
-#include <utility>
 
 namespace pqrs::osx::xpc::impl {
 

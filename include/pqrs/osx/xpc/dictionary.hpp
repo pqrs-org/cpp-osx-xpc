@@ -19,7 +19,7 @@ namespace pqrs::osx::xpc {
 // Shared references refer to the same mutable dictionary; callers must serialize mutations.
 class dictionary final {
 public:
-  dictionary()
+  dictionary() noexcept
       : value_(adopt_xpc_object(xpc_dictionary_create(nullptr,
                                                       nullptr,
                                                       0))) {}
@@ -77,7 +77,7 @@ public:
   }
 
   void set_data(const char* key,
-                std::span<const uint8_t> value) {
+                std::span<const uint8_t> value) noexcept {
     xpc_dictionary_set_data(get(),
                             key,
                             value.data(),
@@ -85,12 +85,12 @@ public:
   }
 
   // Sets a zero-length data value without removing the key.
-  void set_empty_data(const char* key) {
+  void set_empty_data(const char* key) noexcept {
     set_data(key,
              {});
   }
 
-  [[nodiscard]] std::optional<uint64_t> get_uint64(const char* key) const {
+  [[nodiscard]] std::optional<uint64_t> get_uint64(const char* key) const noexcept {
     auto value = xpc_dictionary_get_value(get(), key);
     if (!value || xpc_get_type(value) != XPC_TYPE_UINT64) {
       return std::nullopt;
@@ -98,11 +98,11 @@ public:
     return xpc_uint64_get_value(value);
   }
 
-  void set_uint64(const char* key, uint64_t value) {
+  void set_uint64(const char* key, uint64_t value) noexcept {
     xpc_dictionary_set_uint64(get(), key, value);
   }
 
-  [[nodiscard]] std::optional<bool> get_bool(const char* key) const {
+  [[nodiscard]] std::optional<bool> get_bool(const char* key) const noexcept {
     auto value = xpc_dictionary_get_value(get(),
                                           key);
     if (!value ||
@@ -114,7 +114,7 @@ public:
   }
 
   void set_bool(const char* key,
-                bool value) {
+                bool value) noexcept {
     xpc_dictionary_set_bool(get(),
                             key,
                             value);

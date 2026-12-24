@@ -706,13 +706,13 @@ private:
     });
   }
 
-  bool apply_peer_signing_requirement(connection& connection) const {
+  bool apply_peer_signing_requirement(connection& connection) const noexcept {
     return !options_.common_parameters.signing_requirement ||
            connection.set_peer_code_signing_requirement(
                options_.common_parameters.signing_requirement->c_str()) == 0;
   }
 
-  static errc connection_error(xpc_object_t event) {
+  [[nodiscard]] static errc connection_error(xpc_object_t event) noexcept {
     if (event == XPC_ERROR_CONNECTION_INTERRUPTED) {
       return errc::connection_interrupted;
     }
@@ -857,8 +857,6 @@ private:
   }
 
   [[nodiscard]] std::expected<peer_id, errc> add_peer(connection connection) {
-    connection.set_target_queue(queue_);
-
     if (!apply_peer_signing_requirement(connection)) {
       return std::unexpected(errc::invalid_signing_requirement);
     }
