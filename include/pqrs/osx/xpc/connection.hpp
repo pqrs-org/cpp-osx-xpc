@@ -54,6 +54,9 @@ public:
 
   static connection create_listener(const listener_options& options,
                                     dispatch_queue_t queue) noexcept {
+    if (options.listener_parameters.service_name.find('\0') != std::string::npos) {
+      return {};
+    }
     if (options.listener_parameters.service_name.empty()) {
       // Create an anonymous listener, which cannot be looked up by service name.
       // After listener::listener_started, obtain its endpoint with copy_endpoint()
@@ -85,6 +88,9 @@ public:
       return result;
     }
 
+    if (options.client_parameters.service_name.find('\0') != std::string::npos) {
+      return {};
+    }
     return create_mach_service(options.client_parameters.service_name.c_str(),
                                queue,
                                options.client_parameters.privileged

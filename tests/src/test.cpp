@@ -1,3 +1,4 @@
+#include "test_expectations.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -269,7 +270,44 @@ int main() {
   auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
   auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
 
+  "options reject embedded NUL before forwarding C strings to XPC"_test = [&] {
+    test_expectations expect;
+    for (const auto& value : {std::string(1, '\0') + "anchor apple",
+                              std::string("anchor apple") + '\0' + " and identifier \"org.example.expected\"",
+                              std::string("anchor apple") + '\0'}) {
+      common_options::parameters common;
+      common.signing_requirement = value;
+      expect(!client_options(common).validate());
+      expect(!listener_options(common).validate());
+      auto c = client::make({.dispatcher = dispatcher, .options = client_options(common)});
+      auto l = listener::make({.dispatcher = dispatcher, .options = listener_options(common)});
+      expect(!c && c.error() == make_error::invalid_options);
+      expect(!l && l.error() == make_error::invalid_options);
+
+      client_options client_parameters;
+      client_parameters.client_parameters.service_name = value;
+      listener_options listener_parameters;
+      listener_parameters.listener_parameters.service_name = value;
+      expect(!client_parameters.validate());
+      expect(!listener_parameters.validate());
+      auto queue = dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
+      expect(connection::create_client(client_parameters, queue).get() == nullptr);
+      expect(connection::create_listener(listener_parameters, queue).get() == nullptr);
+      c = client::make({.dispatcher = dispatcher, .options = client_parameters});
+      l = listener::make({.dispatcher = dispatcher, .options = listener_parameters});
+      expect(!c && c.error() == make_error::invalid_options);
+      expect(!l && l.error() == make_error::invalid_options);
+    }
+
+    // An endpoint takes precedence; an unused service name is not forwarded.
+    auto service = make_transport<listener>(dispatcher);
+    client_options options({.client_parameters = {.service_name = std::string(1, '\0'), .endpoint = service->copy_endpoint()}});
+    expect(options.validate());
+    expect(static_cast<bool>(client::make({.dispatcher = dispatcher, .options = options})));
+  };
+
   "options validate common limits and client retry intervals"_test = [&] {
+    test_expectations expect;
     // Accept the defaults, a higher payload limit, and an empty-only payload limit.
     expect(listener_options{}.validate());
     expect(client_options{}.validate());
@@ -404,6 +442,7 @@ int main() {
   };
 
   "client endpoint validation rejects non-endpoint objects before calling XPC"_test = [&] {
+    test_expectations expect;
     auto listener = make_transport<pqrs::osx::xpc::listener>(
         dispatcher);
     client_options options;
@@ -426,6 +465,7 @@ int main() {
   };
 
   "empty connection operations are safe and report missing connection"_test = [] {
+    test_expectations expect;
     // Exercise configuration and inspection without a native connection.
     connection empty;
     empty.set_target_queue(nullptr);
@@ -445,6 +485,7 @@ int main() {
   };
 
   "object and dictionary bool conversion reflects ownership"_test = [] {
+    test_expectations expect;
     // Empty wrappers must be false; borrowing and moving must preserve valid ownership.
     object empty;
     expect(!empty);
@@ -472,6 +513,7 @@ int main() {
   };
 
   "dictionary retains events and distinguishes missing or mistyped values"_test = [] {
+    test_expectations expect;
     // Wrap a borrowed dictionary and let the original wrapper leave scope.
     auto retained = [] {
       dictionary source;
@@ -562,6 +604,7 @@ int main() {
   };
 
   "dictionary message type access rejects missing and mistyped values"_test = [] {
+    test_expectations expect;
     // Require a uint64 entry while accepting the full uint64 range, including zero.
     dictionary message;
     expect(!message.get_uint64("type"));
@@ -577,6 +620,7 @@ int main() {
   };
 
   "peer interruption invalidates the session and pending requests block retries"_test = [] {
+    test_expectations expect;
     // Use a native connection so mark_ready_for_communication captures an
     // identity. This test exercises peer state only; no listener is started.
     peer value{connection::create_listener(listener_options{},
@@ -632,6 +676,7 @@ int main() {
   };
 
   "copying a handler can release the last transport owner"_test = [&] {
+    test_expectations expect;
     struct release_on_copy final {
       std::unique_ptr<listener>& owner;
       bool& armed;
@@ -663,6 +708,7 @@ int main() {
   };
 
   "request replies and notifications preserve dispatcher execution"_test = [&] {
+    test_expectations expect;
     std::atomic<peer_id> listener_peer{0}, client_peer{0};
     std::atomic<uid_t> listener_peer_euid{static_cast<uid_t>(-1)};
     std::atomic<uid_t> client_peer_euid{static_cast<uid_t>(-1)};
@@ -703,13 +749,13 @@ int main() {
     auto listener_connection = listener->connect({
         .session_started = [&](const auto& context) {
           auto id = context.id;
-          listener_peer = id;
           expect(context.identity.has_value());
           listener_peer_euid = context.identity->get_euid();
           listener_peer_egid = context.identity->get_egid();
           listener_peer_audit_session_id = context.identity->get_audit_session_id();
           listener_peer_pid = context.identity->get_pid();
           on_dispatcher = listener->dispatcher_thread();
+          listener_peer = id;
         },
         .request_received = [&](const auto& context, auto data) {
           auto id = context.peer.id;
@@ -736,12 +782,12 @@ int main() {
           {
               .session_started = [&](const auto& context) {
                 auto id = context.id;
-                client_peer = id;
                 expect(context.identity.has_value());
                 client_peer_euid = context.identity->get_euid();
                 client_peer_egid = context.identity->get_egid();
                 client_peer_audit_session_id = context.identity->get_audit_session_id();
                 client_peer_pid = context.identity->get_pid();
+                client_peer = id;
               },
               .message_received = [&](const auto& context, auto data) {
                 expect(context.identity.has_value());
@@ -792,6 +838,7 @@ int main() {
   };
 
   "listener peer limit rejects excess connections without disrupting admitted peers"_test = [&] {
+    test_expectations expect;
     std::atomic<int> listener_peers{0}, rejected_connection_retries{0};
     std::atomic<peer_id> admitted_client_peer{0}, recovered_client_peer{0};
     std::atomic<bool> replied{false};
@@ -894,6 +941,7 @@ int main() {
   };
 
   "payload limits accept the boundary and reject larger outgoing requests"_test = [&] {
+    test_expectations expect;
     // Both the message limit and the submission byte limit can require empty payloads.
     for (const auto& parameters : {common_options::parameters{.max_message_size = 0},
                                    common_options::parameters{.max_message_size = 4},
@@ -974,6 +1022,7 @@ int main() {
   };
 
   "an explicit larger payload limit permits a round trip"_test = [&] {
+    test_expectations expect;
     constexpr size_t limit = 64 * 1024;
     std::atomic<peer_id> client_peer{0};
     std::atomic<bool> completed{false}, matches{false};
@@ -1039,6 +1088,7 @@ int main() {
   };
 
   "timeout disconnects and reconnects with a new peer"_test = [&] {
+    test_expectations expect;
     // Keep both original reply tokens unanswered and reply normally after reconnection.
     std::atomic<peer_id> client_peer{0};
     std::atomic<session_id> ready_session{0}, closed_session{0}, timeout_session{0}, pending_session{0};
@@ -1163,6 +1213,7 @@ int main() {
   };
 
   "session-bound submissions and cancellation handle a reused peer ID"_test = [&] {
+    test_expectations expect;
     std::atomic<peer_id> ready_peer{0};
     std::atomic<session_id> ready_session{0}, ended_session{0}, cancelled_session{0};
     std::atomic_int messages{0}, requests{0}, completions{0}, stale_completions{0};
@@ -1283,6 +1334,7 @@ int main() {
   };
 
   "a stale session does not schedule invalidation for a full send queue"_test = [] {
+    test_expectations expect;
     impl::send_submission_queue submissions(1, 1);
     const auto current = std::make_shared<peer::session_identity>();
     const auto old = std::make_shared<peer::session_identity>();
@@ -1301,6 +1353,7 @@ int main() {
   };
 
   "accepted request retains the ended session when cancelled before sending"_test = [&] {
+    test_expectations expect;
     auto service = make_transport<pqrs::osx::xpc::listener>(
         dispatcher);
     auto client = impl::transport_test_access::make<client_options>(
@@ -1356,6 +1409,7 @@ int main() {
   };
 
   "an invalidation reply carries the ended session before the connection event"_test = [&] {
+    test_expectations expect;
     std::unique_ptr<pqrs::osx::xpc::listener> service;
     std::promise<reply_token> request_received;
     run_on_dispatcher(dispatcher, [&] {
@@ -1415,6 +1469,7 @@ int main() {
   };
 
   "send submission congestion invalidates only the affected XPC peer"_test = [&] {
+    test_expectations expect;
     for (bool listener_congested : {false, true}) {
       const common_options::parameters limits{
           .tick_interval = 20ms,
@@ -1555,6 +1610,7 @@ int main() {
   };
 
   "XPC receive reservations span peers and disconnects"_test = [] {
+    test_expectations expect;
     pqrs::not_null_shared_ptr_t<std::atomic_size_t> total = std::make_shared<std::atomic_size_t>(0);
     std::shared_ptr<const void> held;
     {
@@ -1576,6 +1632,7 @@ int main() {
   };
 
   "receive delivery overflow closes and reconnects the XPC connection"_test = [&] {
+    test_expectations expect;
     enum class delivery { message,
                           request,
                           reply };
@@ -1706,6 +1763,7 @@ int main() {
   };
 
   "request capacity and submission deadlines invalidate the XPC peer"_test = [&] {
+    test_expectations expect;
     for (bool expires_in_queue : {false, true}) {
       const auto expected_error = make_error_code(expires_in_queue ? errc::request_timeout
                                                                    : errc::too_many_requests);
@@ -1809,6 +1867,7 @@ int main() {
   };
 
   "rejected replies can be retried and duplicate replies do not invalidate a congested peer"_test = [&] {
+    test_expectations expect;
     auto payload = [](std::initializer_list<uint8_t> bytes) {
       return std::make_shared<const std::vector<uint8_t>>(bytes);
     };
@@ -1900,6 +1959,7 @@ int main() {
   };
 
   "oversized incoming payload is rejected before application dispatch"_test = [&] {
+    test_expectations expect;
     // Give the client a larger limit so it can send a payload the listener must reject.
     std::atomic<peer_id> client_peer{0};
     std::atomic<int> requests{0}, closed{0};
@@ -1969,6 +2029,7 @@ int main() {
   };
 
   "native replies correlate out of order and are single use"_test = [&] {
+    test_expectations expect;
     // Collect two reply tokens, reply in reverse order, and attempt to reuse the first token.
     std::atomic<peer_id> client_peer{0};
     std::atomic<int> completed{0};
@@ -2051,6 +2112,7 @@ int main() {
   };
 
   "reply tokens cannot be consumed by another transport with the same peer id"_test = [&] {
+    test_expectations expect;
     // Use two transports with matching numeric peer IDs to test token ownership across transports.
     std::atomic<peer_id> listener_peer{0}, client_peer{0};
     std::atomic<bool> completed{false}, matches{false};
@@ -2129,6 +2191,7 @@ int main() {
   };
 
   "discarding a reply does not interrupt the connection"_test = [&] {
+    test_expectations expect;
     // Discard the first reply token and reply to the next request on the same connection.
     std::atomic<peer_id> client_peer{0};
     std::atomic<int> requests{0}, session_ends{0}, completed{0};
@@ -2216,6 +2279,7 @@ int main() {
   };
 
   "client verifies the signature of native handshake replies"_test = [&] {
+    test_expectations expect;
     // Require a signature that the listener cannot satisfy when returning the handshake reply.
     std::atomic<int> admitted{0}, terminations{0}, session_ends{0};
 
@@ -2271,6 +2335,7 @@ int main() {
 
   "signature rejection stops the client regardless of callback ordering"_test =
       [&] {
+        test_expectations expect;
         for (bool ready : {false, true}) {
           for (bool reply_first : {false, true}) {
             std::atomic_int recoveries{0}, retries{0}, starts{0}, ends{0},
@@ -2331,6 +2396,7 @@ int main() {
       };
 
   "listener reports setup failure before a session starts"_test = [&] {
+    test_expectations expect;
     std::atomic<int> starts{0}, ends{0}, failures{0};
     std::unique_ptr<pqrs::osx::xpc::listener> service;
     run_on_dispatcher(dispatcher, [&] {
@@ -2368,6 +2434,7 @@ int main() {
   };
 
   "signature requirement rejects a peer before application messages"_test = [&] {
+    test_expectations expect;
     // Configure the listener to reject the connecting executable before accepting application traffic.
     std::atomic<int> admitted{0}, requests{0}, connection_failures{0};
 
@@ -2423,6 +2490,7 @@ int main() {
   };
 
   "invalid signature requirement fails closed"_test = [&] {
+    test_expectations expect;
     // Provide a malformed signing requirement and observe listener startup signals.
     std::atomic<int> bound{0}, failed{0};
 
@@ -2458,6 +2526,7 @@ int main() {
   };
 
   "invalid named listener recommends restarting the process"_test = [&] {
+    test_expectations expect;
     std::atomic<int> terminated{0};
 
     // This test process is not a launchd job that advertises this Mach service,
@@ -2490,6 +2559,7 @@ int main() {
   };
 
   "invalid client signature requirement fails without retrying"_test = [&] {
+    test_expectations expect;
     std::atomic<int> failures{0}, completions{0};
 
     auto listener = make_transport<pqrs::osx::xpc::listener>(
@@ -2535,6 +2605,7 @@ int main() {
   };
 
   "signal exceptions allow remaining subscribers to run before recovery"_test = [&] {
+    test_expectations expect;
     std::atomic<int> failures{0}, started_observers{0}, failing_recovery_observers{0};
     std::atomic<bool> delivered_before_recovery{false}, correct_error{false}, on_dispatcher{false}, restarted{false};
 
@@ -2605,6 +2676,7 @@ int main() {
   };
 
   "completion exceptions are reported without escaping the dispatcher"_test = [&] {
+    test_expectations expect;
     // Establish an echo connection and observe terminal errors from the client.
     std::atomic<peer_id> client_peer{0};
     std::atomic<int> failures{0}, completions{0};
@@ -2675,6 +2747,7 @@ int main() {
   };
 
   "submission before start can be retried without invoking a completion"_test = [&] {
+    test_expectations expect;
     auto client = make_transport<pqrs::osx::xpc::client>(
         dispatcher);
     auto payload = std::make_shared<const std::vector<uint8_t>>();
@@ -2682,7 +2755,7 @@ int main() {
     expect(client->async_request({
                .id = 1,
                .data = payload,
-               .completion = [](auto) {
+               .completion = [&expect](auto) {
                  expect(false);
                },
            }) == submission_result::retryable);
@@ -2696,6 +2769,7 @@ int main() {
   };
 
   "exceptions on the XPC queue stop work without replaying application requests"_test = [&] {
+    test_expectations expect;
     // Allow submission on this thread but throw when the completion is copied on another thread.
     struct throwing_copy {
       std::thread::id submitting_thread{std::this_thread::get_id()};
@@ -2790,6 +2864,7 @@ int main() {
   };
 
   "factory retains handlers before automatic listener startup"_test = [&] {
+    test_expectations expect;
     std::promise<bool> started;
     auto ready = started.get_future();
     auto owner = make_transport<pqrs::osx::xpc::listener>(
@@ -2805,6 +2880,7 @@ int main() {
   };
 
   "destruction discards startup notifications already queued on the dispatcher"_test = [&] {
+    test_expectations expect;
     std::atomic_size_t notifications{0};
     run_on_dispatcher(dispatcher, [&] {
       auto owner = make_transport<pqrs::osx::xpc::listener>(
@@ -2823,6 +2899,7 @@ int main() {
   };
 
   "destruction closes the connection and discards pending request callbacks"_test = [&] {
+    test_expectations expect;
     std::atomic_size_t received{0}, ended{0}, completions{0};
     std::atomic<peer_id> ready_peer{0};
     std::optional<reply_token> pending_reply;
@@ -2872,6 +2949,7 @@ int main() {
   };
 
   "destruction allows immediate dispatcher termination"_test = [&] {
+    test_expectations expect;
     for (bool destroy_on_dispatcher : {false, true}) {
       auto clock = std::make_shared<pqrs::dispatcher::hardware_time_source>();
       auto local_dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(clock);
@@ -2905,6 +2983,7 @@ int main() {
   };
 
   "destruction completes cancellation with retained native handles and long timer waits"_test = [&] {
+    test_expectations expect;
     using access = impl::transport_test_access;
     for (bool destroy_on_dispatcher : {false, true}) {
       for (bool already_cancelled : {false, true}) {
@@ -2946,6 +3025,7 @@ int main() {
   };
 
   "destruction drains native replies even while remote reply tokens are retained"_test = [&] {
+    test_expectations expect;
     using access = impl::transport_test_access;
     std::atomic<peer_id> server_peer{0}, client_peer{0};
     std::atomic_size_t requests{0}, client_completions{0};
@@ -3005,6 +3085,7 @@ int main() {
   };
 
   "listener handshake limits validate defaults and deadlines"_test = [] {
+    test_expectations expect;
     expect(listener_options{}.listener_parameters.max_peer_count == 1024_u);
     expect(listener_options{}.listener_parameters.handshake_timeout == 30s);
     for (auto timeout : {0ms, -1ms, std::chrono::duration_cast<std::chrono::milliseconds>(1h + 1ms)}) {
@@ -3014,6 +3095,7 @@ int main() {
   };
 
   "silent accepted peers time out and release their connection slot"_test = [&] {
+    test_expectations expect;
     std::atomic_size_t timed_out{0}, sessions{0}, ended{0};
     auto listener = impl::transport_test_access::make<listener_options>(dispatcher, listener_options({
                                                                                         .common_parameters = {.tick_interval = 1h},
@@ -3057,6 +3139,7 @@ int main() {
   };
 
   "late hello is rejected before the next listener timer tick"_test = [&] {
+    test_expectations expect;
     std::atomic_size_t timed_out{0}, sessions{0};
     auto listener = impl::transport_test_access::make<listener_options>(dispatcher, listener_options({
                                                                                         .common_parameters = {.tick_interval = 1h},
@@ -3084,6 +3167,7 @@ int main() {
   };
 
   "factories reject unavailable dispatchers before native startup"_test = [] {
+    test_expectations expect;
     static_assert(std::is_aggregate_v<client::make_parameters>);
     static_assert(std::is_aggregate_v<listener::make_parameters>);
     using dispatcher_type = pqrs::dispatcher::dispatcher;
@@ -3123,6 +3207,7 @@ int main() {
 
   // Exercise queued events/timers during destruction under AddressSanitizer.
   "shutdown while connection is starting"_test = [&] {
+    test_expectations expect;
     // Keep a listener alive while repeatedly destroying clients immediately after starting them.
     auto listener = make_transport<pqrs::osx::xpc::listener>(
         dispatcher,
