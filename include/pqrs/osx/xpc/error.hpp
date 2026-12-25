@@ -68,10 +68,12 @@ inline std::error_code make_error_code(errc value) noexcept {
     }
   };
 
-  static category instance;
+  // Error codes can be created or inspected by global destructors. Keep the
+  // category alive for the process lifetime; error_code only stores a reference.
+  static auto* const instance = new category;
   return {
       static_cast<int>(value),
-      instance,
+      *instance,
   };
 }
 

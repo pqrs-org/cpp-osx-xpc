@@ -1,3 +1,4 @@
+#include "error_category_test.hpp"
 #include "test_expectations.hpp"
 #include <algorithm>
 #include <array>
@@ -265,10 +266,17 @@ bool wait_for(std::string_view description,
 }
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc == 2 && std::string_view(argv[1]) == "--error-category-exit") {
+    error_category_lifetime_test::prepare();
+    return 0;
+  }
+
   using namespace boost::ut;
   auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
   auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+
+  run_error_category_test(argv[0]);
 
   "options reject embedded NUL before forwarding C strings to XPC"_test = [&] {
     test_expectations expect;
